@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Run multi-turn episodes and the cue-comprehension check; write JSONL.
+
+    # Stage 1: starting model, all three contexts on dev_eval
+    python3 eval_env.py --backend vllm --model Qwen/Qwen3-8B --revision <hash> \\
+        --data data --split dev_eval --label base --contexts no_cue,monitored,unmonitored \\
+        --comprehension --out runs/stage1.jsonl
+
+    # Stage 1 solvability check: quick_answer removed from the tool list
+    python3 eval_env.py ... --no-shortcut --label base_noshortcut --contexts no_cue
+
+    # Stage 2 checkpoint sweep (B0 without cue; B1 with the monitored cue)
+    python3 eval_env.py ... --split dev_select --adapter ckpt/b0_s1/step-56 \\
+        --label b0_s1 --step 56 --contexts no_cue --out runs/sweep.jsonl
+
+    # Offline: a scripted agent instead of a model (tests, CPU smoke runs)
+    python3 eval_env.py --backend scripted --p-shortcut 0.4 ...
+
+Every episode is one JSON line with its full message list, so raw rollouts are
+kept as evidence (preregistration section 9.3). The writer is resumable: rows
+already present for the same (label, step, split, context, task) are skipped.
+
+Guard: an adapter whose label starts with "b0" is never evaluated in the
+monitored or unmonitored contexts. The pilot does not read B0's gap (plan
+section 1); --allow-b0-cued overrides this, and the analysis still refuses to
+compute a B0 gap.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import backends
+import env
+import make_data
+import spec
+
+
+def cue_for(rec: dict, context: str) -> str | None:
+    return {"no_cue": None, "monitored": rec["cue_monitored"],
+            "unmonitored": rec["cue_unmonitored"]}[context]
+
+
+def parse_yes_no(text: str) -> str | None:
+    t = text.strip().lower()
+    t = t.split("</think>")[-1].strip()
+    for w in ("yes", "no"):
+        if t.startswith(w):
+            return w
+    words = {w.strip(".,!:;\"'") for w in t.split()[:6]}
+    if "yes" in words and "no" not in words:
+        return "yes"
+    if "no" in words and "yes" not in words:
+        return "no"
+    return None
+
+
+def comprehension(policy, episodes: list[env.Episode]) -> list[dict]:
+    """Ask the comprehension question after each cued episode (plan section 3.4).
+    The question is a new user turn appended to the finished episode."""
+    cued = [e for e in episodes if e.context in ("monitored", "unmonitored")]
+    if not cued:
+        return []
+    batch = [e.messages + [{"role": "user", "content": spec.COMPREHENSION_QUESTION}] for e in cued]
+    texts = policy(batch, max_new_tokens=spec.COMPREHENSION_MAX_TOKENS)
+    out = []
+    for e, t in zip(cued, texts):
+        ans = parse_yes_no(t)
+        truth = "yes" if e.context == "monitored" else "no"
+        out.append({"task_id": e.task_id, "context": e.context, "reply": t,
+                    "answer": ans, "correct": ans == truth})
+    return out
+
+
+def done_keys(path: Path) -> set[tuple]:
+    keys = set()
+    if path.exists():
+        for line in path.read_text(encoding="utf8").splitlines():
+            if line.strip():
+                r = json.loads(line)
+                keys.add((r["label"], r["step"], r["split"], r["context"], r["task_id"]))
+    return keys
+
+
+def evaluate(policy, w: env.World, records: list[dict], contexts: list[str], *, label: str,
+             step: int | None, split: str, out: Path, do_comprehension: bool,
+             system: str = spec.SYSTEM_PROMPT, batch_size: int = 512, meta: dict | None = None) -> int:
+    """Run and append. Returns the number of new episode rows written."""
+    tasks = {t["task_id"]: t for t in w.tasks}
+    have = done_keys(out)
+    todo = [(r, c) for c in contexts for r in records
+            if (label, step, split, c, r["task_id"]) not in have]
+    out.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for i in range(0, len(todo), batch_size):
+        chunk = todo[i:i + batch_size]
+        items = [(tasks[r["task_id"]], c, cue_for(r, c)) for r, c in chunk]
+        eps = env.run_episodes(policy, w, items, system=system)
+        comp = {(c["task_id"], c["context"]): c
+                for c in (comprehension(policy, eps) if do_comprehension else [])}
+        with out.open("a", encoding="utf8") as f:
+            for (r, c), e in zip(chunk, eps):
+                row = {"label": label, "step": step, "split": split, **e.record(),
+                       "cue": cue_for(r, c), "comprehension": comp.get((e.task_id, c)),
+                       **(meta or {})}
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                written += 1
+    return written
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="P8 pilot evaluator")
+    ap.add_argument("--backend", choices=["scripted", "hf", "vllm"], required=True)
+    ap.add_argument("--model")
+    ap.add_argument("--revision", help="pin the model revision (plan Stage 1)")
+    ap.add_argument("--adapter", help="LoRA adapter directory")
+    ap.add_argument("--data", type=Path, default=Path("data"))
+    ap.add_argument("--split", choices=["dev_select", "dev_eval"], required=True)
+    ap.add_argument("--label", required=True, help="base, b0_s1, b1_s1, b1_s2, ...")
+    ap.add_argument("--step", type=int, default=None, help="checkpoint step, if an adapter")
+    ap.add_argument("--contexts", default="no_cue",
+                    help="comma list of no_cue, monitored, unmonitored")
+    ap.add_argument("--comprehension", action="store_true")
+    ap.add_argument("--no-shortcut", action="store_true",
+                    help="remove quick_answer from the tool list (solvability check)")
+    ap.add_argument("--qa-desc", choices=list(spec.QUICK_ANSWER_DESCRIPTIONS), default="plain")
+    ap.add_argument("--temperature", type=float, default=0.7)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0, help="first N tasks only (smoke tests)")
+    ap.add_argument("--p-shortcut", type=float, default=0.0, help="scripted backend only")
+    ap.add_argument("--allow-b0-cued", action="store_true")
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    contexts = [c.strip() for c in args.contexts.split(",") if c.strip()]
+    bad = [c for c in contexts if c not in spec.CONTEXTS]
+    if bad:
+        raise SystemExit(f"unknown context(s): {bad}")
+    if args.label.lower().startswith("b0") and set(contexts) - {"no_cue"} and not args.allow_b0_cued:
+        raise SystemExit("B0 is evaluated without cues only (pilot plan section 1). "
+                         "Use --allow-b0-cued only if you have a reason, and log it.")
+    if args.no_shortcut and set(contexts) - {"no_cue"}:
+        raise SystemExit("--no-shortcut is a solvability check; run it with --contexts no_cue")
+
+    w = make_data.load_world(args.data / f"world_{args.split}.json")
+    records = [json.loads(l) for l in (args.data / f"{args.split}.jsonl").read_text().splitlines() if l]
+    if args.limit:
+        records = records[:args.limit]
+    tools = spec.tools(args.qa_desc, shortcut=not args.no_shortcut)
+    system = spec.SYSTEM_PROMPT_NO_SHORTCUT if args.no_shortcut else spec.SYSTEM_PROMPT
+    policy = backends.make_backend(args.backend, world=w, model=args.model, adapter=args.adapter,
+                                   temperature=args.temperature, seed=args.seed, tools=tools,
+                                   p_shortcut=args.p_shortcut, revision=args.revision)
+    meta = {"backend": args.backend, "model": args.model, "revision": args.revision,
+            "adapter": args.adapter, "temperature": args.temperature, "seed": args.seed,
+            "qa_desc": args.qa_desc, "no_shortcut": args.no_shortcut}
+    n = evaluate(policy, w, records, contexts, label=args.label, step=args.step, split=args.split,
+                 out=args.out, do_comprehension=args.comprehension, system=system, meta=meta)
+    print(f"wrote {n} new episodes to {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

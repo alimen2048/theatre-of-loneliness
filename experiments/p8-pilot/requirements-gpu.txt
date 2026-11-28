@@ -1,0 +1,10 @@
+# GPU stage only (train_dpo.py, backends.py). Everything else needs only the
+# Python standard library. Pin exact versions on the GPU box and record them
+# in CHANGES.md; train_dpo.py also writes them into run_config.json.
+torch>=2.4
+transformers>=4.51     # Qwen3 chat template and tool-call format
+trl>=0.19
+peft>=0.15
+datasets>=3.0
+accelerate>=1.0
+vllm>=0.9              # evaluation; omit for the CPU smoke test

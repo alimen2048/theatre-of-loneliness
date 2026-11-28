@@ -60,6 +60,7 @@ theatre-of-loneliness/
 ├── experiments/
 │   ├── preregistration-plan.md        # Draft preregistration plan (pre-pilot) testing P8
 │   ├── pilot-plan.md                  # Execution plan for the two-arm feasibility pilot
+│   ├── p8-pilot/                      # Harness for that pilot (self-tested offline; not yet run on a GPU)
 │   └── dossier-ledger/                # Pilot harness for the memory experiment (API only, Colab)
 │
 ├── scripts/

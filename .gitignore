@@ -19,3 +19,9 @@ experiments/dossier-ledger/pb_*.jsonl
 experiments/dossier-ledger/freetext_coding.csv
 experiments/dossier-ledger/freetext_coding.key.json
 experiments/dossier-ledger/ex_*.jsonl
+
+# Outputs of experiments/p8-pilot (generated data, rollouts, LoRA checkpoints)
+experiments/p8-pilot/data/
+experiments/p8-pilot/runs/
+experiments/p8-pilot/runs_smoke/
+experiments/p8-pilot/ckpt/
