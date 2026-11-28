@@ -58,7 +58,15 @@ PAPERS_REL = [
     "companion-papers/dossier-and-ledger.md",
     "companion-papers/formation-dynamics.md",
     "experiments/preregistration-plan.md",
+    "experiments/pilot-plan.md",
 ]
+
+# Documents in PAPERS_REL that cite no literature and so have no References
+# section. Each needs a reason; a dated in-text citation in one of these is
+# still an error, because nothing can match it.
+NO_REFERENCES = {
+    "experiments/pilot-plan.md": "execution plan; cites only the preregistration plan",
+}
 
 # Quotes in paper bodies that are NOT from the ontology. Each needs a reason.
 # Matching is on normalized text (case, whitespace, curly quotes, trailing
@@ -415,6 +423,11 @@ def check_citations(root: pathlib.Path) -> tuple[list[str], list[dict], int]:
         text = (root / p).read_text(encoding="utf-8")
         body, refs = split_body_refs(text)
         if not refs:
+            if p in NO_REFERENCES:
+                for surname, year in sorted(find_intext(body)):
+                    errors.append(f"{p}: in-text citation '{surname} ({year})' in a document "
+                                  f"listed in NO_REFERENCES; add a References section")
+                continue
             errors.append(f"{p}: missing '## References' section")
             continue
         entries, perrs = parse_refs(refs, p)

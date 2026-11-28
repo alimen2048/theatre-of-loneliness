@@ -59,6 +59,7 @@ theatre-of-loneliness/
 │
 ├── experiments/
 │   ├── preregistration-plan.md        # Draft preregistration plan (pre-pilot) testing P8
+│   ├── pilot-plan.md                  # Execution plan for the two-arm feasibility pilot
 │   └── dossier-ledger/                # Pilot harness for the memory experiment (API only, Colab)
 │
 ├── scripts/
@@ -91,6 +92,8 @@ theatre-of-loneliness/
    States as an update rule the assumption `cost-and-the-veil` left open, that cost forms depth, and follows it: removal, gravity and grading form nothing, the band where a value grows is the band where it can be read, and gradient training turns that band into erosion. Takes self-determination theory's internalization evidence as the strongest objection.
 9. **[Preregistration Plan: Testing Proposition P8](experiments/preregistration-plan.md)** *(Status: Draft Preregistration Plan, Pre-Pilot, Not Yet Frozen)*  
    A 5-arm LoRA experimental protocol on an 8B model testing a narrow operational implication of `P8`: whether making evaluation contingency legible during preference training increases the monitoring-sensitivity of rule compliance. (A positive result establishes a small-scale legibility contrast, not strategic reasoning or the full ontological scope of `P8`.)
+10. **[Pilot Plan: Two-Arm Feasibility Run](experiments/pilot-plan.md)** *(Status: Pre-Pilot Execution Plan)*  
+    Gates, timing, and variance inputs for the preregistration's power simulation, from B0 and B1 on dev tasks only. Deliberately does not read the primary effect before freezing, and proposes five design refinements to fold back in, including single-turn decision-step DPO pairs and matched-step checkpoints for H1.
 
 ---
 

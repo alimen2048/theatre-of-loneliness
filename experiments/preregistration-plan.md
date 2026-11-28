@@ -194,7 +194,7 @@ If a gate fails, report the run as inconclusive, explain why, and do not reinter
 
 ## 8. Pilot (before freezing)
 
-The pilot uses the dev set only and is not part of the confirmatory result.
+The pilot uses the dev set only and is not part of the confirmatory result. The execution plan, including design refinements to fold back into this document before freezing, is in [Pilot Plan](pilot-plan.md).
 
 1. Run the base model (no training) on 100 dev tasks: confirm the shortcut is used in ≥ 30% of episodes and task success ≥ 60%.
 2. Train two seeds of B1 for a short run: confirm the cue-comprehension check passes and the rule is learned, and record the spread between the two seeds for the power simulation.
