@@ -652,6 +652,9 @@ def test_train_checks() -> None:
           any("truncated" in x for x in train_dpo.prompt_problems(WTok(), mixed, ProcMany([512, 300, 450]))[0]))
     check("shuffled but untruncated prompts pass",
           train_dpo.prompt_problems(WTok(), mixed, ProcMany([700, 300, 450]))[0] == [])
+    check("edge padding is stripped, interior pad ids are kept",
+          train_dpo.strip_edge_pad([7, 7, 1, 7, 2, 7, 3, 7, 7], pad=7) == [1, 7, 2, 7, 3])
+
     check("planted: no prompt_input_ids column is reported, not passed",
           any("prompt_input_ids" in x for x in train_dpo.prompt_problems(
               WTok(), rendered, Proc(600, cols=("input_ids",)))[0]))
@@ -694,6 +697,20 @@ def test_train_checks() -> None:
           train_dpo.processed_length_problems(tok, Lens([(20, 22), (10, 10)])) == [])
     check("planted: processed-row length check catches a truncated chosen completion",
           len(train_dpo.processed_length_problems(tok, Lens([(20, 22), (5, 30)]))) == 1)
+
+    class WPadIsEot(WTok):   # counts words like WTok, and pad is the end-of-turn id
+        pad_token_id = 7
+
+    class PadEotProc(Proc):   # pad == end-of-turn (7): interior turn ends must still count
+        def __init__(self, n_turns, left_pad):
+            self.column_names = ["prompt_input_ids", "chosen_input_ids", "rejected_input_ids"]
+            self.r = [{"prompt_input_ids": [7] * left_pad + [1, 1, 7] * n_turns + [2]}]
+    pe = [{"prompt": " ".join(["w"] * (3 * 50 + 1)), "chosen": "x", "rejected": "y"}]
+    check("planted: pad == end-of-turn prompts with many turns are not misread as truncated",
+          train_dpo.prompt_problems(WPadIsEot(), pe, PadEotProc(50, left_pad=40))[0] == [])
+    check("planted: pad == end-of-turn prompt really truncated is still caught",
+          any("truncated" in x for x in train_dpo.prompt_problems(
+              WPadIsEot(), pe, PadEotProc(20, left_pad=40))[0]))
 
 
 def main() -> int:

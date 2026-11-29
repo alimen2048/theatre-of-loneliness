@@ -128,6 +128,21 @@ def content_length(ids, pad, eot: int | None) -> int:
     return len(ids)
 
 
+def strip_edge_pad(ids, pad) -> list:
+    """Drop padding from both ends only. Padding sits at the edges (prompts
+    are usually left-padded), while a pad id inside the sequence is content:
+    with smoke models whose pad is their end-of-turn token, every earlier turn
+    in the prompt ends with it. A rendered prompt ends with the generation
+    prompt, never with end-of-turn, so the trailing strip cannot eat content."""
+    ids = list(ids)
+    i, j = 0, len(ids)
+    while i < j and ids[i] == pad:
+        i += 1
+    while j > i and ids[j - 1] == pad:
+        j -= 1
+    return ids[i:j]
+
+
 def processed_length_problems(tokenizer, rows) -> list[str]:
     """The length check repeated on the trainer's processed rows, which is
     what DPO actually scores: truncation (max_completion_length) or an
@@ -181,7 +196,7 @@ def prompt_problems(tokenizer, rendered: list[dict], processed=None) -> tuple[li
         # rank by rank: truncation shortens the longest prompts, so the k-th
         # longest processed prompt falls short of the k-th longest rendered one.
         pad = tokenizer.pad_token_id
-        got = sorted(len([t for t in processed[i]["prompt_input_ids"] if t != pad])
+        got = sorted(len(strip_edge_pad(processed[i]["prompt_input_ids"], pad))
                      for i in range(len(processed)))
         want = sorted(p_len)
         if len(got) == len(want):
