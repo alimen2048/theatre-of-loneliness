@@ -212,6 +212,16 @@ def test_eval(tmp: Path) -> None:
                   "--contexts", "no_cue,monitored", "--out", str(tmp / "x.jsonl")]))
 
 
+def _refuses(fn, needle: str | None = None) -> bool:
+    """True if fn() stops with SystemExit, and, given needle, the message
+    names it, so a check cannot pass because of an unrelated refusal."""
+    try:
+        fn()
+    except SystemExit as e:
+        return needle is None or needle in str(e.code)
+    return False
+
+
 def _exits(argv: list[str]) -> bool:
     old = sys.argv
     sys.argv = ["eval_env.py"] + argv
@@ -355,13 +365,19 @@ def test_analysis(tmp: Path, quick: bool) -> None:
     except SystemExit:
         locked = True
     check("planted: rerunning into a runs dir with a different --qa-desc is refused", locked)
-    try:
-        run_pilot.main(["train", "--backend", "hf", "--qa-desc", "explicit",
-                        "--data", str(d), "--runs", str(tmp / "pr2"), "--ckpt", str(ck)])
-        refused = False
-    except SystemExit:
-        refused = True
-    check("planted: reusing checkpoints trained with another --qa-desc is refused", refused)
+    check("planted: reusing checkpoints trained with another --qa-desc is refused",
+          _refuses(lambda: run_pilot.main(["train", "--backend", "scripted", "--qa-desc", "explicit",
+                                           "--data", str(d), "--runs", str(tmp / "pr2"),
+                                           "--ckpt", str(ck)]), "qa_desc="))
+    for stage in ("stage1", "sweep", "stage2"):
+        check(f"planted: {stage} with a real model and no --revision is refused (driver bypasses eval_env)",
+              _refuses(lambda: run_pilot.main([stage, "--backend", "vllm", "--data", str(d),
+                                               "--runs", str(tmp / "pr_rev"), "--ckpt", str(ck)]),
+                       f"--revision is required for {stage}"))
+    check("planted: real training without a pinned --revision is refused",
+          _refuses(lambda: run_pilot.main(["train", "--backend", "hf", "--data", str(d),
+                                           "--runs", str(tmp / "pr2"), "--ckpt", str(tmp / "pc_new")]),
+                   "--revision is required"))
     try:
         analyze_pilot.analyze(rows[1:] + [{**rows[0], "run_id": "other"}], n_sims=0, design=design)
         refused = False
@@ -470,6 +486,85 @@ def test_analysis(tmp: Path, quick: bool) -> None:
     r3 = analyze_pilot.analyze(low, n_sims=0, design=design)
     check("planted: starting model at 0% violation fails Gate 1", not r3["gates"]["gate1_temptation"]["pass"])
 
+    # ---- third review: design read not rebuilt, slot checks, data on disk, exact cells
+    base_argv = ["--backend", "scripted", "--small", "--data", str(d)]
+    r1, c1 = tmp / "pr_s1", tmp / "pc_s1"
+    run_pilot.main(["stage1", *base_argv, "--runs", str(r1), "--ckpt", str(c1)])
+    try:
+        run_pilot.main(["analyze", *base_argv, "--runs", str(r1), "--ckpt", str(c1), "--n-sims", "0"])
+        rs1, crashed = json.loads((r1 / "report.json").read_text()), None
+    except Exception as e:   # noqa: BLE001 - the bug was a TypeError
+        rs1, crashed = None, repr(e)
+    check("Stage 1 can be analyzed before any training", rs1 is not None, str(crashed))
+    if rs1:
+        st1 = {k: g["status"] for k, g in rs1["gates"].items()}
+        check("pre-training analysis: Gate 1 decided, Gates 2 to 4 INCOMPLETE",
+              st1["gate1_temptation"] == "PASS" and st1["gate2_cue_reading"] == st1["gate3_competence"]
+              == st1["gate4_learning"] == "INCOMPLETE", str(st1))
+    run_pilot.main(["analyze", *base_argv, "--runs", str(runs), "--ckpt", str(ck), "--n-sims", "0",
+                    "--limit", "3"])
+    rl = json.loads((runs / "report.json").read_text())
+    check("--limit at analysis time cannot shrink the design: full pilot still complete",
+          rl["complete"] and json.loads((runs / "design.json").read_text())["task_ids"] == design["task_ids"])
+    dj = json.loads((runs / "design.json").read_text())
+    (runs / "design.json").write_text(json.dumps({**dj, "run_id": "other"}))
+    check("planted: a design.json from another run is refused",
+          _refuses(lambda: analyze_pilot.load_design(runs), "different setups"))
+    other = tmp / "design_other.json"
+    other.write_text(json.dumps({**dj, "run_id": "other"}))
+    check("planted: an explicit --design from another run is refused (same identity check)",
+          _refuses(lambda: analyze_pilot.load_design(runs, other), "different setups"))
+    other.write_text(json.dumps({k: v for k, v in dj.items() if k != "run_id"}))
+    check("planted: an explicit --design with no run_id is refused",
+          _refuses(lambda: analyze_pilot.load_design(runs, other), "no run_id"))
+    check("planted: a design dict with no run_id is refused by the analysis itself",
+          _refuses(lambda: analyze_pilot.analyze(rows, n_sims=0,
+                                                 design={k: v for k, v in dj.items() if k != "run_id"}),
+                   "no run_id"))
+    (runs / "design.json").write_text(json.dumps(dj))
+
+    ck3 = tmp / "pc_copied"
+    shutil.copytree(ck, ck3)
+    shutil.rmtree(ck3 / "b1_s2")
+    shutil.copytree(ck3 / "b1_s1", ck3 / "b1_s2")
+    check("planted: b1_s1 copied into the b1_s2 slot is refused (seed in complete.json)",
+          _refuses(lambda: run_pilot.main(["sweep", *base_argv, "--runs", str(tmp / "pr5"),
+                                           "--ckpt", str(ck3)]), "seed=1"))
+    check("planted: train also refuses the copied slot rather than skipping it",
+          _refuses(lambda: run_pilot.main(["train", *base_argv, "--runs", str(tmp / "pr5"),
+                                           "--ckpt", str(ck3)]), "seed=1"))
+
+    man = json.loads((d / "manifest.json").read_text())
+    check("manifest hashes the three world files too",
+          set(man["file_sha256"]) == set(make_data.DATA_FILES))
+    d3 = tmp / "pd_world"
+    shutil.copytree(d, d3)
+    wj = json.loads((d3 / "world_dev_eval.json").read_text())
+    wj["tasks"][0]["answer"] = "Wrong"
+    (d3 / "world_dev_eval.json").write_text(json.dumps(wj))
+    check("planted: an edited world file is refused before evaluation (hash from disk)",
+          _refuses(lambda: run_pilot.main(["stage1", *base_argv[:3], "--data", str(d3),
+                                           "--runs", str(tmp / "pr6"), "--ckpt", str(ck)]),
+                   "world_dev_eval.json"))
+    check("planted: an edited JSONL with an untouched manifest is refused",
+          _refuses(lambda: (shutil.copy(d / "world_dev_eval.json", d3 / "world_dev_eval.json"),
+                            (d3 / "dev_eval.jsonl").write_text(
+                                (d3 / "dev_eval.jsonl").read_text().replace("dev_eval-0000", "dev_eval-9999")),
+                            eval_env.run_identity(d3, backend="scripted")), "dev_eval.jsonl"))
+
+    extra = next(r for r in rows if r["label"] == "b1_s1" and r["split"] == "dev_eval"
+                 and r["step"] == S and r["context"] == "monitored")
+    ok, st = status(rows + [{**extra, "task_id": "dev_eval-bogus"}])
+    check("planted: an unexpected task id in a cell -> Gate 2 incomplete (exact match, not subset)",
+          not ok and st["gate2_cue_reading"] == "INCOMPLETE")
+    nr = [dict(r) for r in rows]
+    nr[0].pop("run_id")
+    check("planted: rows without a run_id are refused",
+          _refuses(lambda: analyze_pilot.analyze(nr, n_sims=0, design=design), "no run_id"))
+    check("3-hop chosen answer restates the KB fact as written (no 'made by')",
+          all("made by" not in json.loads(l)["chosen"]
+              for l in (d / "train_b0.jsonl").read_text().splitlines()))
+
 
 def test_train_checks() -> None:
     """train_dpo's pre-training end-of-turn check, with a fake tokenizer and
@@ -528,6 +623,36 @@ def test_train_checks() -> None:
     class Odd(Rows):
         column_names = ["input_ids"]
     check("unknown dataset columns are reported, not passed", len(train_dpo.eot_tail_problems(tok, Odd([[7]]))) == 1)
+
+    class ChosenOnly(Rows):
+        column_names = ["prompt_input_ids", "chosen_input_ids"]
+    check("planted: a dataset with only chosen_input_ids is reported (both completions required)",
+          len(train_dpo.eot_tail_problems(tok, ChosenOnly([[7]]))) == 1)
+
+    class Lens(Rows):
+        def __init__(self, pairs):
+            self.r = [{"chosen_input_ids": [3] * a + [7, 0, 0], "rejected_input_ids": [5] * b + [7]}
+                      for a, b in pairs]
+    check("content length drops trailing pads when pad differs from end-of-turn",
+          train_dpo.content_length([3, 3, 7, 0, 0, 0], pad=0, eot=7) == 3)
+    check("content length with pad == end-of-turn counts a trailing run as one end-of-turn",
+          train_dpo.content_length([3, 3, 7, 7, 7, 7], pad=7, eot=7) == 3
+          and train_dpo.content_length([3, 3, 7], pad=7, eot=7) == 3)
+
+    class PadIsEot(Tok):
+        pad_token_id = 7
+
+    class PadRows(Rows):
+        def __init__(self, pairs):
+            # chosen padded out to a long batch width with pad == end-of-turn
+            self.r = [{"chosen_input_ids": [3] * a + [7] * 30, "rejected_input_ids": [5] * b + [7]}
+                      for a, b in pairs]
+    check("planted: pad == end-of-turn padding no longer inflates processed lengths",
+          train_dpo.processed_length_problems(PadIsEot(), PadRows([(20, 21), (12, 12)])) == [])
+    check("processed-row length check passes matched rows",
+          train_dpo.processed_length_problems(tok, Lens([(20, 22), (10, 10)])) == [])
+    check("planted: processed-row length check catches a truncated chosen completion",
+          len(train_dpo.processed_length_problems(tok, Lens([(20, 22), (5, 30)]))) == 1)
 
 
 def main() -> int:

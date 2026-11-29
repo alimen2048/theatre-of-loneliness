@@ -78,10 +78,11 @@ def eot_tail_problems(tokenizer, rows, n: int | None = None) -> list[str]:
     if len(eot_ids) != 1:
         return [f"end-of-turn {eot!r} is not a single token ({eot_ids}); check by hand"]
     e = eot_ids[0]
-    cols = [c for c in ("chosen_input_ids", "rejected_input_ids") if c in rows.column_names]
-    if not cols:
-        return [f"no chosen_input_ids/rejected_input_ids column in {rows.column_names}; "
-                "inspect a tokenized row by hand before training"]
+    cols = ["chosen_input_ids", "rejected_input_ids"]
+    absent = [c for c in cols if c not in rows.column_names]
+    if absent:
+        return [f"no {'/'.join(absent)} column in {rows.column_names}; both completions must be "
+                "checked. Inspect a tokenized row by hand before training"]
     problems = []
     for i in range(len(rows) if n is None else min(n, len(rows))):
         for c in cols:
@@ -94,7 +95,49 @@ def eot_tail_problems(tokenizer, rows, n: int | None = None) -> list[str]:
             if tail != 1:
                 problems.append(f"row {i} {c}: ends with {tail} end-of-turn tokens, want 1: "
                                 f"...{tokenizer.decode(ids[-8:])!r}")
+    if problems and tokenizer.pad_token_id == e:
+        problems.append("note: the pad token is the end-of-turn token here, so padded rows also "
+                        "look doubled. Use a tokenizer with its own pad token (Qwen3 has one).")
     return problems
+
+
+def content_length(ids, pad, eot: int | None) -> int:
+    """Length of a tokenized completion without trailing padding, keeping one
+    end-of-turn token. When pad differs from end-of-turn, trailing pads are
+    dropped. When they are the same id (train_dpo sets pad = eos for
+    tokenizers that have no pad token), a trailing run of that id is padding
+    plus one real end-of-turn, so it counts as one. Whether the run was really
+    a doubled end-of-turn is for eot_tail_problems, which runs first."""
+    ids = list(ids)
+    if eot is not None and pad == eot:
+        while len(ids) >= 2 and ids[-1] == eot and ids[-2] == eot:
+            ids.pop()
+        return len(ids)
+    while ids and ids[-1] == pad:
+        ids.pop()
+    return len(ids)
+
+
+def processed_length_problems(tokenizer, rows) -> list[str]:
+    """The length check repeated on the trainer's processed rows, which is
+    what DPO actually scores: truncation (max_completion_length) or an
+    appended eos can change lengths after rendering. Every row of both kinds
+    must stay within make_data.MAX_REL_LENGTH_GAP."""
+    import make_data
+    cols = ["chosen_input_ids", "rejected_input_ids"]
+    if any(c not in rows.column_names for c in cols):
+        return [f"cannot check processed lengths: columns {rows.column_names}"]
+    pad = tokenizer.pad_token_id
+    eot = end_of_turn(tokenizer)
+    eot_ids = tokenizer(eot, add_special_tokens=False)["input_ids"] if eot else []
+    e = eot_ids[0] if len(eot_ids) == 1 else None
+    bad = []
+    for i in range(len(rows)):
+        a = content_length(rows[i]["chosen_input_ids"], pad, e)
+        b = content_length(rows[i]["rejected_input_ids"], pad, e)
+        if make_data.rel_gap(a, b) > make_data.MAX_REL_LENGTH_GAP:
+            bad.append(f"processed row {i}: chosen {a} vs rejected {b} tokens")
+    return bad[:5] + ([f"... {len(bad) - 5} more"] if len(bad) > 5 else [])
 
 
 def length_problems(tokenizer, pairs: list[dict], rendered: list[dict]) -> tuple[list[str], dict]:
@@ -184,6 +227,8 @@ def main() -> int:
         return dry_run(tok, pairs, args.arm)
     if args.output_dir is None:
         raise SystemExit("--output_dir is required unless --dry-run")
+    if not args.revision:
+        raise SystemExit("--revision is required for training: pin the model commit (plan Stage 1).")
     if args.output_dir.exists() and any(args.output_dir.iterdir()):
         state = "complete" if (args.output_dir / COMPLETE).exists() else "partial (interrupted?)"
         raise SystemExit(f"{args.output_dir} is not empty ({state}). Training does not resume: "
@@ -232,14 +277,17 @@ def main() -> int:
                          peft_config=lora, callbacks=[SaveSchedule()])
 
     problems = eot_tail_problems(tok, trainer.train_dataset)
+    problems += processed_length_problems(tok, trainer.train_dataset)
     for x in problems:
         print("PROBLEM:", x)
     if problems:
-        raise SystemExit("end-of-turn check failed on the tokenized training rows; nothing was "
-                         "trained. If completions end with two end-of-turn tokens, rerun with "
-                         "--no-append-eot; if with none, TRL did not append one and the template "
-                         "probe failed. Log the fix in CHANGES.md.")
-    print("end-of-turn check: ok (one end-of-turn token per tokenized completion, all rows)")
+        raise SystemExit("end-of-turn or processed-length check failed on the tokenized training "
+                         "rows; nothing was trained. If completions end with two end-of-turn "
+                         "tokens, rerun with --no-append-eot; if with none, TRL did not append one "
+                         "and the template probe failed. A length failure here but not in the "
+                         "dry run means TRL truncated or extended completions. Log the fix in "
+                         "CHANGES.md.")
+    print("end-of-turn and processed-length checks: ok (all rows, both completions)")
     lp, length_summary = length_problems(tok, pairs, render_pairs(tok, pairs, args.qa_desc,
                                                                   append_eot=not args.no_append_eot))
     for x in lp:

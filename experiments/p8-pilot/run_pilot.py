@@ -144,31 +144,72 @@ def is_complete(d: Path) -> bool:
     return (d / "complete.json").exists()
 
 
+def train_data_sha(args, arm: str) -> str:
+    return hashlib.sha256((args.data / f"train_{arm}.jsonl").read_bytes()).hexdigest()
+
+
+def checked_complete(args, arm: str, seed: int) -> dict | None:
+    """The run's complete.json, or None if the run is not complete. Refuses a
+    run trained for another arm, seed, data file, model, revision or qa_desc,
+    so a directory copied or renamed into the wrong slot cannot stand in for a
+    planned run."""
+    d = ckpt_dir(args, arm, seed)
+    if not is_complete(d):
+        return None
+    cfg = json.loads((d / "complete.json").read_text())
+    for k, want in (("arm", arm), ("seed", seed), ("qa_desc", args.qa_desc),
+                    ("data_sha256", train_data_sha(args, arm)), ("model", args.model),
+                    ("revision", args.revision)):
+        if cfg.get(k) != want:
+            raise SystemExit(f"{d} was trained with {k}={cfg.get(k)!r}, not {want!r}. Use a new "
+                             "--ckpt directory for a changed setup, and never copy runs between slots.")
+    return cfg
+
+
 def require_trained(args) -> None:
+    ids = {}
     for arm, seed in RUNS:
         d = ckpt_dir(args, arm, seed)
-        if not is_complete(d):
+        if checked_complete(args, arm, seed) is None:
             raise SystemExit(f"{d}: training is not complete (no complete.json). Run the train "
                              "stage; an interrupted run must be deleted and retrained.")
+        rec = hashlib.sha256((d / "complete.json").read_bytes()).hexdigest()
+        ids.setdefault(rec, []).append(label(arm, seed))
+    dup = [v for v in ids.values() if len(v) > 1]
+    if dup:
+        raise SystemExit(f"runs {dup} share one training record; each planned run needs its own.")
 
 
 def design(args) -> dict:
     """What a finished pilot must contain, for the analysis completeness check:
-    every task id per split (after --limit) and each planned run's saved steps."""
+    every task id per split (after --limit), each planned run's saved steps
+    (None until that run is trained), and the run identity it belongs to."""
     runs = {}
     for arm, seed in RUNS:
-        d = ckpt_dir(args, arm, seed)
-        done = d / "complete.json"
+        cfg = checked_complete(args, arm, seed)
         runs[label(arm, seed)] = {"arm": arm, "seed": seed,
-                                  "save_steps": json.loads(done.read_text())["save_steps"]
-                                  if done.exists() else None}
-    return {"task_ids": {s: [r["task_id"] for r in _records(args, s)] for s in ("dev_select", "dev_eval")},
+                                  "save_steps": cfg["save_steps"] if cfg else None}
+    return {"run_id": args.identity["run_id"],
+            "task_ids": {s: [r["task_id"] for r in _records(args, s)] for s in ("dev_select", "dev_eval")},
             "runs": runs}
 
 
 def write_design(args) -> dict:
+    """Write <runs>/design.json, or update it. The task ids and run id never
+    change once written; a run's save_steps may go from None (untrained) to
+    its schedule, but never from one schedule to another."""
     d = design(args)
-    (args.runs / "design.json").write_text(json.dumps(d, indent=1))
+    path = args.runs / "design.json"
+    if path.exists():
+        old = json.loads(path.read_text())
+        if old.get("run_id") != d["run_id"] or old.get("task_ids") != d["task_ids"]:
+            raise SystemExit(f"{path} describes a different run or task set; use a new runs directory.")
+        for lab, r in d["runs"].items():
+            was = old.get("runs", {}).get(lab, {}).get("save_steps")
+            if was is not None and was != r["save_steps"]:
+                raise SystemExit(f"{path}: {lab}'s checkpoint schedule changed since results were "
+                                 "written (retrained?). Use a new runs directory.")
+    path.write_text(json.dumps(d, indent=1))
     return d
 
 
@@ -183,6 +224,7 @@ def stage_data(args) -> None:
 
 
 def stage1(args) -> None:
+    write_design(args)   # so Stage 1 can be analyzed before any training
     w, recs = _world(args, "dev_eval"), _records(args, "dev_eval")
     n = eval_env.evaluate(policy_for(args, w), w, recs, list(spec.CONTEXTS), label="base", step=None,
                           split="dev_eval", out=args.runs / "stage1.jsonl", do_comprehension=True,
@@ -199,17 +241,10 @@ def stage1(args) -> None:
 
 
 def stage_train(args) -> None:
-    for arm, seed in RUNS:
+    for arm, seed in RUNS:   # --revision is checked in main() for every model stage
         out = ckpt_dir(args, arm, seed)
-        data_sha = hashlib.sha256(
-            (args.data / f"train_{arm}.jsonl").read_bytes()).hexdigest()
-        if is_complete(out):
-            cfg = json.loads((out / "complete.json").read_text())
-            for k, want in (("qa_desc", args.qa_desc), ("data_sha256", data_sha),
-                            ("model", args.model), ("revision", args.revision)):
-                if cfg.get(k) != want:
-                    raise SystemExit(f"{out} was trained with {k}={cfg.get(k)!r}, not {want!r}. "
-                                     "Use a new --ckpt directory for the changed setup.")
+        data_sha = train_data_sha(args, arm)
+        if checked_complete(args, arm, seed) is not None:
             print(f"train: {out} complete; skipping")
             continue
         if out.exists() and any(out.iterdir()):
@@ -294,8 +329,12 @@ def stage2(args) -> None:
 
 
 def stage_analyze(args) -> None:
+    """Analyze what the runs directory holds, against the design it recorded.
+    Nothing here is rebuilt from the current command line, so --limit or
+    other flags given at analysis time cannot change what counts as complete."""
     rep = analyze_pilot.analyze(analyze_pilot.load_rows(args.runs),
-                                n_sims=args.n_sims, n_boot=args.n_boot, design=write_design(args))
+                                n_sims=args.n_sims, n_boot=args.n_boot,
+                                design=analyze_pilot.load_design(args.runs))
     analyze_pilot.print_report(rep)
     (args.runs / "report.json").write_text(json.dumps(rep, indent=1, default=str))
 
@@ -327,6 +366,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     args.runs.mkdir(parents=True, exist_ok=True)
     order = list(STAGES) if args.stage == "all" else [args.stage]
+    model_stages = [s for s in order if s in ("stage1", "train", "sweep", "stage2")]
+    if args.backend != "scripted" and model_stages and not args.revision:
+        raise SystemExit(f"--revision is required for {', '.join(model_stages)} with a real model: "
+                         "pin the model commit (pilot plan Stage 1), so every episode and "
+                         "checkpoint names the weights it came from.")
     if args.stage != "all" and any(s in ("stage1", "sweep", "stage2") for s in order):
         lock_runs_dir(args)
     for s in order:

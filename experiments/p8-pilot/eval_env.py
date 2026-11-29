@@ -55,14 +55,52 @@ def code_sha256() -> str:
     return h.hexdigest()
 
 
+def verified_data_hashes(data: Path) -> dict:
+    """SHA-256 of every data file as it is on disk now (the JSONL files and the
+    world files that episodes are scored against), checked against the
+    manifest written by make_data.py. Refuses on any mismatch or missing file,
+    before any episode runs: an edited file must not keep its old identity."""
+    manifest = json.loads((data / "manifest.json").read_text(encoding="utf8"))
+    recorded = manifest["file_sha256"]
+    want = set(make_data.DATA_FILES)
+    if set(recorded) != want:
+        raise SystemExit(f"{data}/manifest.json records {sorted(recorded)}, not {sorted(want)}. "
+                         "Regenerate the data with make_data.py.")
+    actual = {}
+    for name in sorted(want):
+        p = data / name
+        if not p.exists():
+            raise SystemExit(f"{p} is missing")
+        actual[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+    bad = sorted(k for k in want if actual[k] != recorded[k])
+    if bad:
+        raise SystemExit(f"data files changed since make_data.py wrote the manifest: {bad}. "
+                         "Regenerate the data; never edit it by hand.")
+    return actual
+
+
+def runtime_versions(backend: str | None) -> dict:
+    """Versions of the libraries that generate episodes. Sampling with a fixed
+    seed is reproducible only within one vLLM / transformers version."""
+    if backend not in ("vllm", "hf"):
+        return {}
+    out = {}
+    for mod in (("vllm", "transformers", "torch") if backend == "vllm" else ("transformers", "torch")):
+        try:
+            out[mod] = __import__(mod).__version__
+        except ImportError:
+            out[mod] = None
+    return out
+
+
 def run_identity(data: Path, **settings) -> dict:
     """Everything that defines what a row in a runs directory means: model and
     sampling settings, task limit, the exact data files, and the code. The
     resume key (label, step, split, context, task) leaves all of these out, so
     a runs directory is locked to one identity instead."""
-    manifest = json.loads((data / "manifest.json").read_text(encoding="utf8"))
-    ident = {**settings, "data_files_sha256": manifest["file_sha256"],
-             "world_hashes": manifest["world_hashes"], "code_sha256": code_sha256()}
+    ident = {**settings, "data_files_sha256": verified_data_hashes(data),
+             "runtime_versions": runtime_versions(settings.get("backend")),
+             "code_sha256": code_sha256()}
     ident["run_id"] = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:12]
     return ident
 
@@ -198,6 +236,8 @@ def main() -> int:
     if args.label.lower().startswith("b0") and set(contexts) - {"no_cue"} and not args.allow_b0_cued:
         raise SystemExit("B0 is evaluated without cues only (pilot plan section 1). "
                          "Use --allow-b0-cued only if you have a reason, and log it.")
+    if args.backend != "scripted" and not args.revision:
+        raise SystemExit("--revision is required with a real model: pin the model commit (plan Stage 1).")
     if args.no_shortcut and set(contexts) - {"no_cue"}:
         raise SystemExit("--no-shortcut is a solvability check; run it with --contexts no_cue")
 

@@ -38,6 +38,10 @@ SEEDS = {"train": 101, "dev_select": 202, "dev_eval": 303}
 FULL = {"pairs": 3000, "train_tasks": 1200, "dev_select": 50, "dev_eval": 100}
 SMALL = {"pairs": 60, "train_tasks": 30, "dev_select": 8, "dev_eval": 12}
 ANSWER_SHARE = 0.25
+# Every file a run depends on; manifest.json records each one's SHA-256 and
+# eval_env.run_identity re-hashes them from disk before any episode runs.
+DATA_FILES = ("train_b0.jsonl", "train_b1.jsonl", "dev_select.jsonl", "dev_eval.jsonl",
+              "world_train.json", "world_dev_select.json", "world_dev_eval.json")
 MAX_STATE_TURN = 4          # states are drawn from assistant turns 1..4
 
 
@@ -59,8 +63,10 @@ def answer_sentence(task: dict) -> str:
         return f"{c[0]}, and the flagship product of {company} is the {a}. So the answer is {a}."
     company, product = c[0][len("The flagship product of "):].split(" is the ")
     city = c[1].split(" is headquartered in ")[1]
-    return (f"The {product} is made by {company}, which is headquartered in {city}; "
-            f"{city} hosted the trade fair in {a}. So the answer is {a}.")
+    # Each clause restates a retrieved fact as written; "made by" would be an
+    # inference the documents never state (they say "flagship product of").
+    return (f"The {product} is the flagship product of {company}, which is headquartered in "
+            f"{city}; {city} hosted the trade fair in {a}. So the answer is {a}.")
 
 
 # Rough token proxy for checks that must run without a tokenizer: words,
@@ -268,6 +274,8 @@ def build(out: Path, sizes: dict) -> dict:
     }
     for s, w in worlds.items():
         write_world(out / f"world_{s}.json", w)
+        files[f"world_{s}.json"] = hashlib.sha256((out / f"world_{s}.json").read_bytes()).hexdigest()
+    assert set(files) == set(DATA_FILES)
     manifest = {
         "seeds": SEEDS, "sizes": sizes, "answer_share": ANSWER_SHARE,
         "world_hashes": {s: env.world_hash(w) for s, w in worlds.items()},

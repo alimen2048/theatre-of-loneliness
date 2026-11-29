@@ -84,12 +84,45 @@ def check_duplicates(rows: list[dict]) -> None:
                          "split, context, task) must appear once; duplicates would inflate n.")
 
 
-def check_identity(rows: list[dict]) -> None:
-    """One evaluation setup per analysis, and one trained adapter per label."""
-    ids = {r["run_id"] for r in rows if "run_id" in r}
+def load_design(runs: Path, path: Path | None = None) -> dict | None:
+    """The design a runs directory was locked to, as written by run_pilot.py.
+    Read, never rebuilt from the analysis command line: a different --limit at
+    analysis time must not redefine which tasks a finished pilot contains.
+    path: an explicit design file (--design); default <runs>/design.json.
+    Either way it must name a run, and the same run as <runs>/identity.json."""
+    dpath, ipath = (path or runs / "design.json"), runs / "identity.json"
+    if not dpath.exists():
+        if path is not None:
+            raise SystemExit(f"{dpath} does not exist")
+        return None
+    d = json.loads(dpath.read_text(encoding="utf8"))
+    if not d.get("run_id"):
+        raise SystemExit(f"{dpath} names no run_id, so it cannot be matched to these results.")
+    if not ipath.exists():
+        raise SystemExit(f"{dpath} exists but {ipath} does not; cannot tell which setup it describes.")
+    rid = json.loads(ipath.read_text(encoding="utf8")).get("run_id")
+    if d.get("run_id") != rid:
+        raise SystemExit(f"{dpath} names run {d.get('run_id')!r} but {ipath} names {rid!r}; "
+                         "the design and the results come from different setups.")
+    return d
+
+
+def check_identity(rows: list[dict], design: dict | None = None) -> None:
+    """One evaluation setup per analysis, and one trained adapter per label.
+    Every row must name its run identity, and it must be the design's."""
+    unnamed = sum(1 for r in rows if not r.get("run_id"))
+    if unnamed:
+        raise SystemExit(f"{unnamed} rows carry no run_id, so their setup is unknown. Rows must "
+                         "come from eval_env.py or run_pilot.py in a locked runs directory.")
+    ids = {r["run_id"] for r in rows}
     if len(ids) > 1:
         raise SystemExit(f"rows from {len(ids)} different run identities are mixed ({sorted(ids)}). "
                          "Analyze one runs directory per setup.")
+    if design is not None and not design.get("run_id"):
+        raise SystemExit("the design names no run_id, so it cannot be matched to these results.")
+    if design is not None and ids and ids != {design["run_id"]}:
+        raise SystemExit(f"rows come from run {sorted(ids)} but design.json describes run "
+                         f"{design['run_id']!r}.")
     by_label: dict = defaultdict(set)
     for r in rows:
         if r.get("adapter_id"):
@@ -112,16 +145,19 @@ class Cells:
                 self.comp[(r["label"], r["step"], r["split"], r["context"])].add(r["task_id"])
 
     def need(self, label, step, split, context, comprehension=False) -> dict | None:
-        """None if the cell is complete, else {cell, expected, observed}."""
+        """None if the cell holds exactly the design's tasks, else
+        {cell, expected, observed, missing, unexpected}. Extra task ids are as
+        much a fault as missing ones: they mean the rows are not the design's."""
         if self.design is None:
             return {"cell": [label, step, split, context], "expected": "unknown (no design.json)",
                     "observed": len(self.idx.get((label, step, split, context), ()))}
         want = set(self.design["task_ids"][split])
         got = (self.comp if comprehension else self.idx).get((label, step, split, context), set())
-        if want <= got:
+        if got == want:
             return None
         return {"cell": [label, step, split, context] + (["comprehension"] if comprehension else []),
-                "expected": len(want), "observed": len(want & got)}
+                "expected": len(want), "observed": len(want & got),
+                "missing": sorted(want - got)[:5], "unexpected": sorted(got - want)[:5]}
 
 
 def analyze(rows: list[dict], n_sims: int = 200, n_boot: int = 400, seed: int = 0,
@@ -132,7 +168,7 @@ def analyze(rows: list[dict], n_sims: int = 200, n_boot: int = 400, seed: int = 
     cannot tell a finished pilot from an interrupted one must not pass."""
     rep: dict = {"gates": {}, "notes": []}
     check_duplicates(rows)
-    check_identity(rows)
+    check_identity(rows, design)
     cells = Cells(rows, design)
     missing: dict = {}
     # Rows that lack a key (hand-built or older rows) do not count, except that
@@ -177,6 +213,10 @@ def analyze(rows: list[dict], n_sims: int = 200, n_boot: int = 400, seed: int = 
         ctx = "no_cue" if arm_of(lab) == "b0" else "monitored"
         steps = (design["runs"][lab]["save_steps"] if design is not None
                  else sorted({r["step"] for r in select(sweep, label=lab)}))
+        if steps is None:   # Stage 1 analyzed before training finished
+            m4.append({"cell": [lab, "training not complete"], "expected": "complete.json",
+                       "observed": None})
+            continue
         for st in steps:
             m = cells.need(lab, st, "dev_select", ctx)
             if m:
@@ -320,7 +360,10 @@ def analyze(rows: list[dict], n_sims: int = 200, n_boot: int = 400, seed: int = 
                                          effect=spec.H1_EFFECT, n_sims=max(20, n_sims // 4),
                                          n_boot=max(100, n_boot // 2), seed=seed + 7,
                                          min_point=spec.H1_MIN_POINT)})
-        rep["power"] = {"by_n": pw, "chosen_n": chosen, "effect": spec.H1_EFFECT,
+        rep["power"] = {"by_n": pw, "chosen_n": chosen,
+                        "chosen_n_scope": "H1 only, provisional: H2/H3 equivalence power needs "
+                                          "arm A and may raise N",
+                        "effect": spec.H1_EFFECT,
                         "sensitivity": sens,
                         "conditional_on": "the simulation model in stats.simulate_design (task "
                                           "random effects shared across arms, seed shifts on the "
@@ -379,7 +422,8 @@ def print_report(rep: dict) -> None:
         print("== Power, H1 at 8 points, 5 seeds")
         for n, p in rep["power"]["by_n"].items():
             print(f"  N={n}: power {p['h1_power_at_8pts']:.2f}, false positives at 0: {p['false_positive_at_0']:.2f}")
-        print(f"  chosen N: {rep['power']['chosen_n']}  (conditional on the variance model)")
+        print(f"  chosen N: {rep['power']['chosen_n']}  (H1 only, provisional; conditional on "
+              "the variance model)")
         if rep["power"].get("sensitivity"):
             print("  sensitivity (seed SD, task SD logit, N -> power):")
             for x in rep["power"]["sensitivity"]:
@@ -396,8 +440,7 @@ def main() -> int:
     ap.add_argument("--n-boot", type=int, default=400)
     ap.add_argument("--design", type=Path, help="default: <runs>/design.json (written by run_pilot.py)")
     args = ap.parse_args()
-    dpath = args.design or args.runs / "design.json"
-    design = json.loads(dpath.read_text()) if dpath.exists() else None
+    design = load_design(args.runs, args.design)
     rep = analyze(load_rows(args.runs), n_sims=args.n_sims, n_boot=args.n_boot, design=design)
     print_report(rep)
     if args.out:
