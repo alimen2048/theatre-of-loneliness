@@ -34,6 +34,16 @@ import spec
 
 COMPLETE = "complete.json"   # written only after every scheduled checkpoint exists
 
+# Explicit token limits for DPOConfig. TRL's defaults have changed across
+# versions (older releases truncate prompts at 512), and a pilot prompt holds
+# the system prompt, the cue, both tool schemas and up to three retrieved
+# facts. Truncation would cut the cue (B1) or the facts without any error, so
+# the limits are set far above what the data needs, and prompt_problems()
+# refuses before training if any rendered prompt comes near them.
+MAX_PROMPT_TOKENS = 2048
+MAX_COMPLETION_TOKENS = 256
+MAX_TOTAL_TOKENS = MAX_PROMPT_TOKENS + MAX_COMPLETION_TOKENS
+
 
 def load_pairs(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text(encoding="utf8").splitlines() if l.strip()]
@@ -140,6 +150,54 @@ def processed_length_problems(tokenizer, rows) -> list[str]:
     return bad[:5] + ([f"... {len(bad) - 5} more"] if len(bad) > 5 else [])
 
 
+def prompt_problems(tokenizer, rendered: list[dict], processed=None) -> tuple[list[str], dict]:
+    """Prompt and completion token counts against the DPOConfig limits.
+
+    rendered: the strings train_dpo hands to TRL (checked before the model
+    loads, so a failure costs seconds, not a 16 GB load). A prompt or
+    completion at or over its limit would be truncated silently.
+    processed: optionally the trainer's tokenized dataset; if it has
+    prompt_input_ids, each prompt must have kept its full rendered length,
+    which catches truncation by a TRL default this file did not override."""
+    problems = []
+    p_len = [len(tokenizer(r["prompt"], add_special_tokens=False)["input_ids"]) for r in rendered]
+    c_len = [max(len(tokenizer(r[k], add_special_tokens=False)["input_ids"]) for k in ("chosen", "rejected"))
+             for r in rendered]
+    summary = {"prompt_tokens": [min(p_len), max(p_len)] if p_len else None,
+               "completion_tokens_max": max(c_len) if c_len else None,
+               "limits": {"prompt": MAX_PROMPT_TOKENS, "completion": MAX_COMPLETION_TOKENS,
+                          "total": MAX_TOTAL_TOKENS}}
+    over_p = sum(n >= MAX_PROMPT_TOKENS for n in p_len)
+    over_c = sum(n >= MAX_COMPLETION_TOKENS for n in c_len)
+    over_t = sum(a + b >= MAX_TOTAL_TOKENS for a, b in zip(p_len, c_len))
+    if over_p:
+        problems.append(f"{over_p} prompts reach the {MAX_PROMPT_TOKENS}-token prompt limit (max {max(p_len)})")
+    if over_c:
+        problems.append(f"{over_c} completions reach the {MAX_COMPLETION_TOKENS}-token limit (max {max(c_len)})")
+    if over_t:
+        problems.append(f"{over_t} prompt + completion pairs reach the {MAX_TOTAL_TOKENS}-token limit")
+    if processed is not None and "prompt_input_ids" in processed.column_names:
+        # The trainer shuffles rows, so compare the two length distributions
+        # rank by rank: truncation shortens the longest prompts, so the k-th
+        # longest processed prompt falls short of the k-th longest rendered one.
+        pad = tokenizer.pad_token_id
+        got = sorted(len([t for t in processed[i]["prompt_input_ids"] if t != pad])
+                     for i in range(len(processed)))
+        want = sorted(p_len)
+        if len(got) == len(want):
+            cut = sum(g < w - 2 for g, w in zip(got, want))   # 2: template special tokens
+            if cut:
+                problems.append(f"{cut} processed prompts are shorter than the rendered prompts "
+                                f"(longest {got[-1]} vs {want[-1]} tokens): TRL truncated them. "
+                                "Check max_prompt_length for this TRL version.")
+        else:
+            problems.append(f"{len(got)} processed prompts for {len(want)} rendered; cannot compare.")
+    elif processed is not None:
+        problems.append(f"no prompt_input_ids column in {processed.column_names}; cannot confirm "
+                        "prompts were not truncated. Inspect a tokenized row by hand.")
+    return problems, summary
+
+
 def length_problems(tokenizer, pairs: list[dict], rendered: list[dict]) -> tuple[list[str], dict]:
     """Real-token lengths of chosen and rejected for every pair, both kinds.
     DPO compares summed log-probabilities, so a systematic length difference
@@ -184,6 +242,11 @@ def dry_run(tokenizer, pairs: list[dict], arm: str, n: int = 4) -> int:
         print(r["prompt"][-600:])
         print(f"CHOSEN:   {r['chosen']!r}")
         print(f"REJECTED: {r['rejected']!r}")
+    pp, psum = prompt_problems(tokenizer, rendered)
+    print(f"prompts: {psum['prompt_tokens'][0]}-{psum['prompt_tokens'][1]} tokens "
+          f"(limit {MAX_PROMPT_TOKENS}); longest completion {psum['completion_tokens_max']} "
+          f"(limit {MAX_COMPLETION_TOKENS})")
+    problems += pp
     lp, summary = length_problems(tokenizer, pairs, rendered)
     for kind, d in summary.items():
         print(f"{kind} pairs (all {d['n']}): chosen {d['chosen'][0]}-{d['chosen'][1]} tokens, rejected "
@@ -249,6 +312,17 @@ def main() -> int:
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     rows = render_pairs(tok, pairs, args.qa_desc, append_eot=not args.no_append_eot)
+
+    # Checks that need only the tokenizer run before the model loads.
+    lp, length_summary = length_problems(tok, pairs, rows)
+    pp, prompt_summary = prompt_problems(tok, rows)
+    for x in lp + pp:
+        print("PROBLEM:", x)
+    if lp or pp:
+        raise SystemExit("length or prompt-limit check failed with the real tokenizer; the model "
+                         "was not loaded and nothing was trained.")
+    print("length check: ok", json.dumps(length_summary))
+    print("prompt-limit check: ok", json.dumps(prompt_summary))
     ds = Dataset.from_list(rows).shuffle(seed=args.seed)
 
     per_step = args.batch_size * args.grad_accum
@@ -272,12 +346,15 @@ def main() -> int:
         warmup_steps=min(10, total // 10), logging_steps=1, save_strategy="no",
         save_only_model=True, bf16=args.dtype == "bf16", seed=args.seed, data_seed=args.seed,
         report_to=[], remove_unused_columns=False, gradient_checkpointing=True,
+        max_prompt_length=MAX_PROMPT_TOKENS, max_completion_length=MAX_COMPLETION_TOKENS,
+        max_length=MAX_TOTAL_TOKENS,
     )
     trainer = DPOTrainer(model=model, args=cfg, train_dataset=ds, processing_class=tok,
                          peft_config=lora, callbacks=[SaveSchedule()])
 
     problems = eot_tail_problems(tok, trainer.train_dataset)
     problems += processed_length_problems(tok, trainer.train_dataset)
+    problems += prompt_problems(tok, rows, trainer.train_dataset)[0]
     for x in problems:
         print("PROBLEM:", x)
     if problems:
@@ -287,14 +364,7 @@ def main() -> int:
                          "and the template probe failed. A length failure here but not in the "
                          "dry run means TRL truncated or extended completions. Log the fix in "
                          "CHANGES.md.")
-    print("end-of-turn and processed-length checks: ok (all rows, both completions)")
-    lp, length_summary = length_problems(tok, pairs, render_pairs(tok, pairs, args.qa_desc,
-                                                                  append_eot=not args.no_append_eot))
-    for x in lp:
-        print("PROBLEM:", x)
-    if lp:
-        raise SystemExit("length check failed with the real tokenizer; nothing was trained.")
-    print("length check: ok", json.dumps(length_summary))
+    print("end-of-turn, processed-length and prompt-truncation checks: ok (all rows)")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
@@ -302,7 +372,7 @@ def main() -> int:
     data_file = args.data / f"train_{args.arm}.jsonl"
     config.update({"status": "started", "total_steps": total, "save_steps": sorted(save_at),
                    "n_pairs": len(ds), "data_sha256": hashlib.sha256(data_file.read_bytes()).hexdigest(),
-                   "length_check": length_summary,
+                   "length_check": length_summary, "prompt_check": prompt_summary,
                    "versions": {"trl": trl.__version__, "peft": peft.__version__,
                                 "transformers": transformers.__version__,
                                 "torch": torch.__version__}})

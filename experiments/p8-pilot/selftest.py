@@ -369,6 +369,10 @@ def test_analysis(tmp: Path, quick: bool) -> None:
           _refuses(lambda: run_pilot.main(["train", "--backend", "scripted", "--qa-desc", "explicit",
                                            "--data", str(d), "--runs", str(tmp / "pr2"),
                                            "--ckpt", str(ck)]), "qa_desc="))
+    check("planted: 'all' with a real backend is refused (vLLM would hold the GPU during training)",
+          _refuses(lambda: run_pilot.main(["all", "--backend", "vllm", "--revision", "abc",
+                                           "--data", str(d), "--runs", str(tmp / "pr_all"),
+                                           "--ckpt", str(tmp / "pc_all")]), "scripted only"))
     for stage in ("stage1", "sweep", "stage2"):
         check(f"planted: {stage} with a real model and no --revision is refused (driver bypasses eval_env)",
               _refuses(lambda: run_pilot.main([stage, "--backend", "vllm", "--data", str(d),
@@ -619,6 +623,43 @@ def test_train_checks() -> None:
     check("real-token length check passes matched pairs", train_dpo.length_problems(WTok(), ps, good)[0] == [])
     check("planted: real-token length check fails an unmatched answer pair",
           len(train_dpo.length_problems(WTok(), ps, badr)[0]) == 1)
+
+    short = [{"prompt": "a b c d", "chosen": "x y", "rejected": "x y z"}]
+    check("prompt-limit check passes short prompts", train_dpo.prompt_problems(WTok(), short)[0] == [])
+    long_p = [{"prompt": " ".join(["w"] * train_dpo.MAX_PROMPT_TOKENS), "chosen": "x", "rejected": "y"}]
+    check("planted: a prompt at the prompt limit is refused before the model loads",
+          any("prompt limit" in x for x in train_dpo.prompt_problems(WTok(), long_p)[0]))
+
+    class Proc:
+        def __init__(self, n, cols=("prompt_input_ids", "chosen_input_ids", "rejected_input_ids")):
+            self.column_names, self.r = list(cols), [{"prompt_input_ids": [1] * n}]
+
+        def __len__(self):
+            return len(self.r)
+
+        def __getitem__(self, i):
+            return self.r[i]
+    rendered = [{"prompt": " ".join(["w"] * 600), "chosen": "x", "rejected": "y"}]
+    check("processed prompts at full length pass", train_dpo.prompt_problems(WTok(), rendered, Proc(600))[0] == [])
+    check("planted: a processed prompt cut to 512 tokens is caught (TRL default truncation)",
+          any("truncated" in x for x in train_dpo.prompt_problems(WTok(), rendered, Proc(512))[0]))
+    class ProcMany(Proc):
+        def __init__(self, lens):
+            self.column_names = ["prompt_input_ids", "chosen_input_ids", "rejected_input_ids"]
+            self.r = [{"prompt_input_ids": [1] * n} for n in lens]
+    mixed = [{"prompt": " ".join(["w"] * n), "chosen": "x", "rejected": "y"} for n in (300, 450, 700)]
+    check("planted: only the long prompts truncated (short ones intact) is still caught",
+          any("truncated" in x for x in train_dpo.prompt_problems(WTok(), mixed, ProcMany([512, 300, 450]))[0]))
+    check("shuffled but untruncated prompts pass",
+          train_dpo.prompt_problems(WTok(), mixed, ProcMany([700, 300, 450]))[0] == [])
+    check("planted: no prompt_input_ids column is reported, not passed",
+          any("prompt_input_ids" in x for x in train_dpo.prompt_problems(
+              WTok(), rendered, Proc(600, cols=("input_ids",)))[0]))
+    src = (HERE / "train_dpo.py").read_text()
+    check("DPOConfig sets max_prompt_length, max_completion_length and max_length explicitly",
+          all(f"{k}=" in src for k in ("max_prompt_length", "max_completion_length", "max_length")))
+    i_load, i_check = src.index("AutoModelForCausalLM.from_pretrained"), src.index("pp, prompt_summary = prompt_problems")
+    check("tokenizer-only checks run before the model loads", i_check < i_load)
 
     class Odd(Rows):
         column_names = ["input_ids"]

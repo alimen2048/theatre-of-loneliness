@@ -365,6 +365,11 @@ def main(argv=None) -> int:
     ap.add_argument("--n-boot", type=int, default=400)
     args = ap.parse_args(argv)
     args.runs.mkdir(parents=True, exist_ok=True)
+    if args.stage == "all" and args.backend != "scripted":
+        raise SystemExit("'all' is for --backend scripted only. With a real model, stage1 would "
+                         "leave vLLM holding most of the GPU memory while train starts a separate "
+                         "training process, which then runs out of memory. Run the stages as "
+                         "separate commands: stage1, train, sweep, stage2, analyze (see README).")
     order = list(STAGES) if args.stage == "all" else [args.stage]
     model_stages = [s for s in order if s in ("stage1", "train", "sweep", "stage2")]
     if args.backend != "scripted" and model_stages and not args.revision:
