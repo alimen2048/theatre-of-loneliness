@@ -25,6 +25,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import defaultdict
@@ -84,7 +85,41 @@ def check_duplicates(rows: list[dict]) -> None:
                          "split, context, task) must appear once; duplicates would inflate n.")
 
 
-def load_design(runs: Path, path: Path | None = None) -> dict | None:
+def verify_design(d: dict, dpath: Path, data: Path | None = None, ckpt: Path | None = None) -> None:
+    """Check the design's contents, not just its run id:
+    - design_sha256 must match the rest of the file (an edit is detected);
+    - with data: the task ids must be the data files' ids (after the design's
+      own limit), so a shortened task list cannot pass even if resealed;
+    - with ckpt: each trained run's save_steps and training_id must match its
+      complete.json."""
+    body = {k: v for k, v in d.items() if k != "design_sha256"}
+    if d.get("design_sha256") != hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest():
+        raise SystemExit(f"{dpath} has been edited since run_pilot.py wrote it (design_sha256 "
+                         "does not match its contents).")
+    if data is not None:
+        lim = d.get("limit") or 0
+        for split, ids in d["task_ids"].items():
+            rows = [json.loads(l) for l in (data / f"{split}.jsonl").read_text(encoding="utf8").splitlines() if l]
+            want = [r["task_id"] for r in (rows[:lim] if lim else rows)]
+            if ids != want:
+                raise SystemExit(f"{dpath}: {split} task ids differ from {data}/{split}.jsonl "
+                                 f"({len(ids)} vs {len(want)}).")
+    if ckpt is not None:
+        for lab, r in d["runs"].items():
+            if r.get("training_id") is None:
+                continue
+            run_dir = ckpt / lab
+            done = run_dir / "complete.json"
+            if not done.exists():
+                raise SystemExit(f"{dpath} names a training run for {lab}, but {done} is missing.")
+            if hashlib.sha256(done.read_bytes()).hexdigest()[:12] != r["training_id"]:
+                raise SystemExit(f"{dpath}: {lab}'s training_id does not match {done}.")
+            if json.loads(done.read_text(encoding="utf8"))["save_steps"] != r["save_steps"]:
+                raise SystemExit(f"{dpath}: {lab}'s save_steps do not match {done}.")
+
+
+def load_design(runs: Path, path: Path | None = None, data: Path | None = None,
+                ckpt: Path | None = None) -> dict | None:
     """The design a runs directory was locked to, as written by run_pilot.py.
     Read, never rebuilt from the analysis command line: a different --limit at
     analysis time must not redefine which tasks a finished pilot contains.
@@ -104,6 +139,7 @@ def load_design(runs: Path, path: Path | None = None) -> dict | None:
     if d.get("run_id") != rid:
         raise SystemExit(f"{dpath} names run {d.get('run_id')!r} but {ipath} names {rid!r}; "
                          "the design and the results come from different setups.")
+    verify_design(d, dpath, data, ckpt)
     return d
 
 
@@ -130,6 +166,19 @@ def check_identity(rows: list[dict], design: dict | None = None) -> None:
     bad = {k: sorted(v) for k, v in by_label.items() if len(v) > 1}
     if bad:
         raise SystemExit(f"rows for one label come from different training runs: {bad}")
+    if design is not None:
+        planned = design.get("runs", {})
+        wrong = []
+        for r in rows:
+            if r["step"] is None:
+                continue
+            want = planned.get(r["label"], {}).get("training_id")
+            if want is None or r.get("adapter_id") != want:
+                wrong.append((r["label"], r["step"], r.get("adapter_id"), want))
+        if wrong:
+            raise SystemExit(f"{len(wrong)} checkpoint rows do not carry the training id the design "
+                             f"records for their label, e.g. {wrong[0]} (label, step, row id, "
+                             "design id). Every checkpoint row must come from the planned run.")
 
 
 class Cells:
@@ -439,8 +488,11 @@ def main() -> int:
     ap.add_argument("--n-sims", type=int, default=200)
     ap.add_argument("--n-boot", type=int, default=400)
     ap.add_argument("--design", type=Path, help="default: <runs>/design.json (written by run_pilot.py)")
+    ap.add_argument("--data", type=Path, help="data dir: re-derive the design's task ids from it")
+    ap.add_argument("--ckpt", type=Path, help="checkpoint dir: check training ids and schedules")
     args = ap.parse_args()
-    design = load_design(args.runs, args.design)
+    ap_data = args.data if args.data else None
+    design = load_design(args.runs, args.design, data=ap_data, ckpt=args.ckpt)
     rep = analyze(load_rows(args.runs), n_sims=args.n_sims, n_boot=args.n_boot, design=design)
     print_report(rep)
     if args.out:

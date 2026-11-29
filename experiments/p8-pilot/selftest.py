@@ -27,6 +27,7 @@ import make_data  # noqa: E402
 import run_pilot  # noqa: E402
 import spec  # noqa: E402
 import stats  # noqa: E402
+import training_record  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -537,6 +538,111 @@ def test_analysis(tmp: Path, quick: bool) -> None:
     check("planted: train also refuses the copied slot rather than skipping it",
           _refuses(lambda: run_pilot.main(["train", *base_argv, "--runs", str(tmp / "pr5"),
                                            "--ckpt", str(ck3)]), "seed=1"))
+
+    # ---- fourth review: design content, training settings, direct adapter, train lock
+    dj = json.loads((runs / "design.json").read_text())
+    check("design.json is sealed and records each run's training id",
+          dj.get("design_sha256") and all(r.get("training_id") for r in dj["runs"].values()))
+    check("the sealed design passes full verification (data and checkpoints)",
+          analyze_pilot.load_design(runs, data=d, ckpt=ck) is not None)
+    shrunk = {**dj, "task_ids": {**dj["task_ids"], "dev_eval": dj["task_ids"]["dev_eval"][:3]}}
+    (runs / "design.json").write_text(json.dumps(shrunk))
+    check("planted: design.json with fewer task ids and the right run_id is refused (content hash)",
+          _refuses(lambda: analyze_pilot.load_design(runs), "edited"))
+    (runs / "design.json").write_text(json.dumps(run_pilot.seal_design(shrunk)))
+    check("planted: a shrunk design that is resealed is still refused against the data files",
+          _refuses(lambda: analyze_pilot.load_design(runs, data=d), "task ids differ"))
+    other_sched = {**dj, "runs": {**dj["runs"], "b1_s1": {**dj["runs"]["b1_s1"],
+                                                          "save_steps": dj["runs"]["b1_s1"]["save_steps"][:-1]}}}
+    (runs / "design.json").write_text(json.dumps(run_pilot.seal_design(other_sched)))
+    check("planted: a resealed design with another schedule is refused against complete.json",
+          _refuses(lambda: analyze_pilot.load_design(runs, ckpt=ck), "save_steps"))
+    (runs / "design.json").write_text(json.dumps(dj))
+
+    wrong_id = [dict(r) for r in rows]
+    for r in wrong_id:
+        if r["label"] == "b1_s2" and r["step"] is not None:
+            r["adapter_id"] = dj["runs"]["b1_s1"]["training_id"]
+    check("planted: checkpoint rows carrying another run's training id are refused",
+          _refuses(lambda: analyze_pilot.analyze(wrong_id, n_sims=0, design=dj), "training id"))
+    no_id = [dict(r) for r in rows]
+    next(r for r in no_id if r["step"] is not None)["adapter_id"] = None
+    check("planted: a checkpoint row with no training id is refused",
+          _refuses(lambda: analyze_pilot.analyze(no_id, n_sims=0, design=dj), "training id"))
+
+    ck4 = tmp / "pc_settings"
+    shutil.copytree(ck, ck4)
+    rec = json.loads((ck4 / "b1_s2" / "complete.json").read_text())
+    for k, v in (("beta", 0.5), ("lr", 1e-4), ("rank", 8)):
+        bad = {**rec, k: v, "scripted": False,
+               "versions": {m: "1" for m in spec.TRAINING_LIBRARIES}}
+        (ck4 / "b1_s2" / "complete.json").write_text(json.dumps(bad))
+        check(f"planted: a run trained with another {k} is refused for its slot",
+              _refuses(lambda: training_record.check(ck4 / "b1_s2", arm="b1", seed=2,
+                                                     data_sha256=rec["data_sha256"], model=rec["model"],
+                                                     revision=rec["revision"], qa_desc=rec["qa_desc"]),
+                       f"{k}="))
+    good = {**rec, "scripted": False, "versions": {m: "1" for m in spec.TRAINING_LIBRARIES}}
+    (ck4 / "b1_s2" / "complete.json").write_text(json.dumps(good))
+    check("a run with the pilot settings and recorded versions is accepted (real record)",
+          training_record.check(ck4 / "b1_s2", arm="b1", seed=2, data_sha256=rec["data_sha256"],
+                                model=rec["model"], revision=rec["revision"],
+                                qa_desc=rec["qa_desc"]) is not None)
+    v2 = {**good, "versions": {**good["versions"], "trl": "2"}}
+    check("planted: runs trained with different TRL versions are refused together",
+          _refuses(lambda: training_record.same_libraries({"b1_s1": good, "b1_s2": v2}), "library versions"))
+    check("train_dpo defaults are the pilot settings",
+          all(f'default=P["{k}"]' in (HERE / "train_dpo.py").read_text() for k in spec.PILOT_TRAINING
+              if k != "no_append_eot"))
+
+    def direct(*extra):
+        old = sys.argv
+        sys.argv = ["eval_env.py", "--backend", "scripted", "--data", str(d), "--split", "dev_select",
+                    "--model", "Qwen/Qwen3-8B", "--contexts", "monitored",
+                    "--out", str(tmp / "pr_direct" / "x.jsonl"), *extra]
+        try:
+            eval_env.main()
+        finally:
+            sys.argv = old
+    st0 = dj["runs"]["b1_s1"]["save_steps"][0]
+    check("direct eval of a valid adapter runs and records its training id",
+          not _refuses(lambda: direct("--label", "b1_s1", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                      "--step", str(st0)))
+          and all(json.loads(l)["adapter_id"] == dj["runs"]["b1_s1"]["training_id"]
+                  for l in (tmp / "pr_direct" / "x.jsonl").read_text().splitlines()))
+    check("planted: direct eval naming another model than the adapter's is refused",
+          _refuses(lambda: direct("--label", "b1_s1", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                  "--step", str(st0), "--model", "other/model",
+                                  "--out", str(tmp / "pr_direct2" / "x.jsonl")), "model="))
+    check("planted: direct eval of b1_s1's adapter under label b1_s2 is refused",
+          _refuses(lambda: direct("--label", "b1_s2", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                  "--step", str(st0)), "seed=1"))
+    check("planted: direct eval with a step that is not a scheduled checkpoint is refused",
+          _refuses(lambda: direct("--label", "b1_s1", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                  "--step", "9999"), "scheduled checkpoints"))
+    smoke_out = tmp / "pr_smoke" / "smoke.jsonl"
+    check("a non-pilot label (smoke test) may evaluate a complete run's scheduled checkpoint",
+          not _refuses(lambda: direct("--label", "smoke", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                      "--step", str(st0), "--out", str(smoke_out))))
+    # same run id as the pilot, so only the training-id check stands between them and the analysis
+    smoke_rows = [{**json.loads(l), "run_id": ident["run_id"]} for l in smoke_out.read_text().splitlines()]
+    check("planted: smoke rows mixed into the pilot rows are refused by the analysis",
+          _refuses(lambda: analyze_pilot.analyze(rows + smoke_rows, n_sims=0, design=dj), "training id"))
+    check("planted: direct eval of a step that is not scheduled is refused for a smoke label too",
+          _refuses(lambda: direct("--label", "smoke", "--adapter", str(ck / "b1_s1" / f"step-{st0}"),
+                                  "--step", "9999", "--out", str(smoke_out)), "scheduled checkpoints"))
+
+    d5 = tmp / "pd_train_lock"
+    shutil.copytree(d, d5)
+    run_pilot.main(["stage1", "--backend", "scripted", "--small", "--data", str(d5),
+                    "--runs", str(tmp / "pr_tl"), "--ckpt", str(tmp / "pc_tl")])
+    run_pilot.main(["data", "--backend", "scripted", "--data", str(d5),
+                    "--runs", str(tmp / "pr_tl"), "--ckpt", str(tmp / "pc_tl")])   # FULL: different data
+    check("planted: train refuses to start when the data changed since Stage 1",
+          _refuses(lambda: run_pilot.main(["train", "--backend", "scripted", "--data", str(d5),
+                                           "--runs", str(tmp / "pr_tl"), "--ckpt", str(tmp / "pc_tl")]),
+                   "different setup")
+          and not (tmp / "pc_tl").exists())
 
     man = json.loads((d / "manifest.json").read_text())
     check("manifest hashes the three world files too",

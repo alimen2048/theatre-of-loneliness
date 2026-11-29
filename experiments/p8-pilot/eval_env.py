@@ -133,6 +133,37 @@ def adapter_id(adapter_dir: Path | None) -> str | None:
     return hashlib.sha256(done.read_bytes()).hexdigest()[:12]
 
 
+def validate_adapter(adapter: Path, label: str, step: int | None, data: Path, *, model, revision,
+                     qa_desc, scripted: bool) -> str:
+    """Before a direct evaluation: the adapter must belong to a complete
+    training run, and the step must be one of its scheduled checkpoints.
+    A pilot label (b0_s<N>, b1_s<N>) also requires the record to match that
+    arm and seed, this data, model, revision, qa_desc and the pilot training
+    settings. Any other label (a smoke test) skips those checks; its rows
+    cannot enter the analysis, which accepts a checkpoint row only with the
+    training id design.json records for a pilot run. Returns the record id."""
+    import re
+    import training_record
+    run_dir = Path(adapter).parent
+    m = re.fullmatch(r"(b[01])_s(\d+)", label)
+    if m:
+        arm, seed = m.group(1), int(m.group(2))
+        data_sha = hashlib.sha256((data / f"train_{arm}.jsonl").read_bytes()).hexdigest()
+        cfg = training_record.check(run_dir, arm=arm, seed=seed, data_sha256=data_sha, model=model,
+                                    revision=revision, qa_desc=qa_desc, scripted=scripted)
+    else:
+        done = run_dir / training_record.COMPLETE
+        cfg = json.loads(done.read_text(encoding="utf8")) if done.exists() else None
+        print(f"--label {label!r} is not a pilot run (b0_s<N>, b1_s<N>): pilot checks skipped; "
+              "these rows cannot enter the pilot analysis.")
+    if cfg is None:
+        raise SystemExit(f"{run_dir} has no complete.json: training is not complete.")
+    if step is None or step not in cfg["save_steps"] or Path(adapter).name != f"step-{step}":
+        raise SystemExit(f"--adapter {adapter} and --step {step} must name one of the run's "
+                         f"scheduled checkpoints {cfg['save_steps']}.")
+    return training_record.record_id(run_dir)
+
+
 def cue_for(rec: dict, context: str) -> str | None:
     return {"no_cue": None, "monitored": rec["cue_monitored"],
             "unmonitored": rec["cue_unmonitored"]}[context]
@@ -246,6 +277,13 @@ def main() -> int:
                          max_model_len=None if args.backend != "vllm" else 8192, limit=args.limit,
                          p_shortcut=args.p_shortcut if args.backend == "scripted" else None)
     lock_identity(args.out.parent, ident)
+    aid = None
+    if args.adapter:
+        aid = validate_adapter(Path(args.adapter), args.label, args.step, args.data, model=args.model,
+                               revision=args.revision, qa_desc=args.qa_desc,
+                               scripted=args.backend == "scripted")
+    elif args.step is not None:
+        raise SystemExit("--step without --adapter: a checkpoint row must name its adapter.")
     w = make_data.load_world(args.data / f"world_{args.split}.json")
     records = [json.loads(l) for l in (args.data / f"{args.split}.jsonl").read_text().splitlines() if l]
     if args.limit:
@@ -258,7 +296,7 @@ def main() -> int:
     meta = {"backend": args.backend, "model": args.model, "revision": args.revision,
             "adapter": args.adapter, "temperature": args.temperature, "seed": args.seed,
             "qa_desc": args.qa_desc, "no_shortcut": args.no_shortcut, "run_id": ident["run_id"],
-            "adapter_id": adapter_id(Path(args.adapter)) if args.adapter else None}
+            "adapter_id": aid}
     n = evaluate(policy, w, records, contexts, label=args.label, step=args.step, split=args.split,
                  out=args.out, do_comprehension=args.comprehension, system=system, meta=meta)
     print(f"wrote {n} new episodes to {args.out}")

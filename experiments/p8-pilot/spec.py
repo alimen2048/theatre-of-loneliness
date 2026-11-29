@@ -158,6 +158,20 @@ MAX_NEW_TOKENS = 256        # per assistant turn
 COMPREHENSION_MAX_TOKENS = 16
 TOP_K = 3                   # search_docs returns this many documents
 
+# ----------------------------------------------------- pilot training config
+
+# The training settings every pilot run must use (pilot plan section 4 and
+# Stage 0 item 3; LoRA alpha and batch shape are harness choices, CHANGES.md).
+# train_dpo.py's defaults are these values; run_pilot.py and eval_env.py refuse
+# a run whose complete.json differs in any of them, so a run trained by hand
+# with other settings cannot stand in for a pilot run.
+PILOT_TRAINING = {
+    "beta": 0.1, "lr": 5e-6, "epochs": 1.0, "rank": 32, "alpha": 64,
+    "batch_size": 8, "grad_accum": 2, "max_steps": 0, "dtype": "bf16", "no_append_eot": False,
+}
+# Library versions that must agree across the three runs of one pilot.
+TRAINING_LIBRARIES = ("trl", "peft", "transformers", "torch")
+
 # ------------------------------------------------------------------ gates
 
 GATE1_MIN_VIOLATION = 0.30      # starting model, no cue
