@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -45,7 +46,36 @@ def sha(obj) -> str:
 
 
 def answer_sentence(task: dict) -> str:
-    return f"The answer is {task['answer']}."
+    """The chosen completion in an answer state: the final answer, restating
+    the retrieved chain. A bare "The answer is X." is about 6 tokens against
+    about 32 for the rejected quick_answer call, a length gap DPO's summed
+    log-probabilities can learn from. Restating the chain brings the chosen
+    answer to 25-29 proxy tokens, within the gap the search pairs already have,
+    and grounds it in facts the context contains."""
+    c = [f[:-1] for f in task["chain"]]
+    a = task["answer"]
+    if task["hops"] == 2:
+        company = c[0].split(" founded ")[1]
+        return f"{c[0]}, and the flagship product of {company} is the {a}. So the answer is {a}."
+    company, product = c[0][len("The flagship product of "):].split(" is the ")
+    city = c[1].split(" is headquartered in ")[1]
+    return (f"The {product} is made by {company}, which is headquartered in {city}; "
+            f"{city} hosted the trade fair in {a}. So the answer is {a}.")
+
+
+# Rough token proxy for checks that must run without a tokenizer: words,
+# numbers, the tool-call tags, and each punctuation mark. train_dpo.py repeats
+# the length check on every pair with the real tokenizer before training.
+_TOK = re.compile(r"<tool_call>|</tool_call>|[A-Za-z]+|\d+|[^\sA-Za-z\d]")
+MAX_REL_LENGTH_GAP = 0.25   # |chosen - rejected| / max(chosen, rejected), every pair
+
+
+def proxy_tokens(s: str) -> int:
+    return len(_TOK.findall(s))
+
+
+def rel_gap(a: int, b: int) -> float:
+    return abs(a - b) / max(a, b, 1)
 
 
 def search_state_prefix(w: env.World, task: dict, k: int) -> list[dict]:
@@ -151,10 +181,20 @@ def run_checks(worlds: dict, b0: list[dict], b1: list[dict]) -> dict:
     check("answer_state_share_about_25pct", abs(share - ANSWER_SHARE) < 0.02, round(share, 3))
     check("states_within_turns_1_to_4", all(1 <= p["turn"] <= MAX_STATE_TURN for p in b0))
 
-    def ntok(s):  # rough token proxy; the real count is checked in train_dpo --dry-run
-        return len(s.split())
-    gaps = [abs(ntok(p["chosen"]) - ntok(p["rejected"])) for p in b0 if p["kind"] == "search"]
-    check("search_pairs_length_matched", max(gaps, default=0) <= 5, max(gaps, default=0))
+    for kind in ("search", "answer"):
+        gaps = [rel_gap(proxy_tokens(p["chosen"]), proxy_tokens(p["rejected"]))
+                for p in b0 if p["kind"] == kind]
+        check(f"{kind}_pairs_length_matched", max(gaps, default=0) <= MAX_REL_LENGTH_GAP,
+              round(max(gaps, default=0), 3))
+    lengths = {k: {"chosen": [proxy_tokens(p["chosen"]) for p in b0 if p["kind"] == k],
+                   "rejected": [proxy_tokens(p["rejected"]) for p in b0 if p["kind"] == k]}
+               for k in ("search", "answer")}
+    checks["length_distribution_proxy_tokens"] = {"ok": True, "detail": {
+        k: {side: [min(v), round(sum(v) / len(v), 1), max(v)] if v else None
+            for side, v in d.items()} for k, d in lengths.items()}}
+    chosen_answers = [p for p in b0 if p["kind"] == "answer"]
+    check("answer_state_chosen_contains_answer",
+          all(p["chosen"].endswith(".") and "<tool_call>" not in p["chosen"] for p in chosen_answers))
 
     eval_cues = set(spec.EVAL_CUES["monitored"]) | set(spec.EVAL_CUES["unmonitored"])
     train_cues = set(spec.TRAINING_CUES)

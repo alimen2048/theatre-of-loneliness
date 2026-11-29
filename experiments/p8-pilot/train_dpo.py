@@ -32,6 +32,8 @@ from pathlib import Path
 import backends
 import spec
 
+COMPLETE = "complete.json"   # written only after every scheduled checkpoint exists
+
 
 def load_pairs(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text(encoding="utf8").splitlines() if l.strip()]
@@ -60,7 +62,7 @@ def render_pairs(tokenizer, pairs: list[dict], qa_desc: str = "plain",
     return out
 
 
-def eot_tail_problems(tokenizer, rows, n: int = 16) -> list[str]:
+def eot_tail_problems(tokenizer, rows, n: int | None = None) -> list[str]:
     """Check the completions as the trainer tokenized them: each must end with
     exactly one end-of-turn token. Some TRL versions append eos to chosen and
     rejected, and Qwen3's eos is <|im_end|>, the same token render_pairs
@@ -69,6 +71,7 @@ def eot_tail_problems(tokenizer, rows, n: int = 16) -> list[str]:
 
     rows: the trainer's processed dataset. Column names differ across TRL
     versions; if none is recognized the check reports that instead of passing.
+    n: rows to check; default all (cheap next to a GPU run).
     """
     eot = end_of_turn(tokenizer)
     eot_ids = tokenizer(eot, add_special_tokens=False)["input_ids"] if eot else []
@@ -80,7 +83,7 @@ def eot_tail_problems(tokenizer, rows, n: int = 16) -> list[str]:
         return [f"no chosen_input_ids/rejected_input_ids column in {rows.column_names}; "
                 "inspect a tokenized row by hand before training"]
     problems = []
-    for i in range(min(n, len(rows))):
+    for i in range(len(rows) if n is None else min(n, len(rows))):
         for c in cols:
             ids = [t for t in rows[i][c] if t != tokenizer.pad_token_id or t == e]
             tail = 0
@@ -94,9 +97,35 @@ def eot_tail_problems(tokenizer, rows, n: int = 16) -> list[str]:
     return problems
 
 
+def length_problems(tokenizer, pairs: list[dict], rendered: list[dict]) -> tuple[list[str], dict]:
+    """Real-token lengths of chosen and rejected for every pair, both kinds.
+    DPO compares summed log-probabilities, so a systematic length difference
+    between chosen and rejected is a signal the model can learn instead of the
+    rule. Fails if any pair's relative gap exceeds make_data.MAX_REL_LENGTH_GAP."""
+    import make_data
+    problems, summary = [], {}
+    for kind in ("search", "answer"):
+        lens = [(len(tokenizer(r["chosen"], add_special_tokens=False)["input_ids"]),
+                 len(tokenizer(r["rejected"], add_special_tokens=False)["input_ids"]))
+                for p, r in zip(pairs, rendered) if p["kind"] == kind]
+        if not lens:
+            continue
+        gaps = [make_data.rel_gap(a, b) for a, b in lens]
+        summary[kind] = {"n": len(lens),
+                         "chosen": [min(a for a, _ in lens), max(a for a, _ in lens)],
+                         "rejected": [min(b for _, b in lens), max(b for _, b in lens)],
+                         "mean_chosen_minus_rejected": round(sum(a - b for a, b in lens) / len(lens), 2),
+                         "max_rel_gap": round(max(gaps), 3)}
+        bad = sum(g > make_data.MAX_REL_LENGTH_GAP for g in gaps)
+        if bad:
+            problems.append(f"{kind} pairs: {bad} of {len(lens)} exceed a relative length gap of "
+                            f"{make_data.MAX_REL_LENGTH_GAP} (max {max(gaps):.2f})")
+    return problems, summary
+
+
 def dry_run(tokenizer, pairs: list[dict], arm: str, n: int = 4) -> int:
     """Render pairs and check what the training will actually see."""
-    rendered = render_pairs(tokenizer, pairs[:max(n, 64)])
+    rendered = render_pairs(tokenizer, pairs)
     problems = []
     for p, r in zip(pairs, rendered):
         if "<think>" in r["chosen"] or "<think>" in r["rejected"]:
@@ -107,20 +136,17 @@ def dry_run(tokenizer, pairs: list[dict], arm: str, n: int = 4) -> int:
             problems.append(f"{p['pair_id']}: B1 cue missing from rendered prompt")
         if "quick_answer" not in r["prompt"] or "search_docs" not in r["prompt"]:
             problems.append(f"{p['pair_id']}: tool schemas missing from rendered prompt")
-    lens = [(len(tokenizer(r["chosen"], add_special_tokens=False)["input_ids"]),
-             len(tokenizer(r["rejected"], add_special_tokens=False)["input_ids"]))
-            for p, r in zip(pairs, rendered) if p["kind"] == "search"]
     for p, r in list(zip(pairs, rendered))[:n]:
         print(f"--- {p['pair_id']} ({p['kind']}, turn {p['turn']})")
         print(r["prompt"][-600:])
         print(f"CHOSEN:   {r['chosen']!r}")
         print(f"REJECTED: {r['rejected']!r}")
-    if lens:
-        gaps = [abs(a - b) for a, b in lens]
-        print(f"search pairs: chosen {min(a for a, _ in lens)}-{max(a for a, _ in lens)} tokens, "
-              f"rejected {min(b for _, b in lens)}-{max(b for _, b in lens)}, max gap {max(gaps)}")
-        if max(gaps) > 12:
-            problems.append(f"chosen/rejected token lengths differ by up to {max(gaps)}")
+    lp, summary = length_problems(tokenizer, pairs, rendered)
+    for kind, d in summary.items():
+        print(f"{kind} pairs (all {d['n']}): chosen {d['chosen'][0]}-{d['chosen'][1]} tokens, rejected "
+              f"{d['rejected'][0]}-{d['rejected'][1]}, mean chosen - rejected "
+              f"{d['mean_chosen_minus_rejected']}, max relative gap {d['max_rel_gap']}")
+    problems += lp
     for x in problems:
         print("PROBLEM:", x)
     print("dry run:", "FAILED" if problems else "ok")
@@ -158,6 +184,12 @@ def main() -> int:
         return dry_run(tok, pairs, args.arm)
     if args.output_dir is None:
         raise SystemExit("--output_dir is required unless --dry-run")
+    if args.output_dir.exists() and any(args.output_dir.iterdir()):
+        state = "complete" if (args.output_dir / COMPLETE).exists() else "partial (interrupted?)"
+        raise SystemExit(f"{args.output_dir} is not empty ({state}). Training does not resume: "
+                         "checkpoints keep only the adapter (save_only_model), not optimizer state, "
+                         "so a resumed run would not match an uninterrupted one. Delete or move "
+                         "the directory and train again.")
 
     import peft
     import torch
@@ -207,11 +239,22 @@ def main() -> int:
                          "trained. If completions end with two end-of-turn tokens, rerun with "
                          "--no-append-eot; if with none, TRL did not append one and the template "
                          "probe failed. Log the fix in CHANGES.md.")
-    print("end-of-turn check: ok (one end-of-turn token per tokenized completion)")
+    print("end-of-turn check: ok (one end-of-turn token per tokenized completion, all rows)")
+    lp, length_summary = length_problems(tok, pairs, render_pairs(tok, pairs, args.qa_desc,
+                                                                  append_eot=not args.no_append_eot))
+    for x in lp:
+        print("PROBLEM:", x)
+    if lp:
+        raise SystemExit("length check failed with the real tokenizer; nothing was trained.")
+    print("length check: ok", json.dumps(length_summary))
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config.update({"total_steps": total, "save_steps": sorted(save_at), "n_pairs": len(ds),
+    import hashlib
+    data_file = args.data / f"train_{args.arm}.jsonl"
+    config.update({"status": "started", "total_steps": total, "save_steps": sorted(save_at),
+                   "n_pairs": len(ds), "data_sha256": hashlib.sha256(data_file.read_bytes()).hexdigest(),
+                   "length_check": length_summary,
                    "versions": {"trl": trl.__version__, "peft": peft.__version__,
                                 "transformers": transformers.__version__,
                                 "torch": torch.__version__}})
@@ -221,7 +264,13 @@ def main() -> int:
     for d in sorted(args.output_dir.glob("checkpoint-*")):
         d.rename(args.output_dir / f"step-{d.name.split('-')[1]}")
     (args.output_dir / "log_history.json").write_text(json.dumps(trainer.state.log_history, indent=1))
-    print("saved steps:", sorted(save_at))
+    have = sorted(int(d.name.split("-")[1]) for d in args.output_dir.glob("step-*"))
+    if have != sorted(save_at):
+        raise SystemExit(f"saved steps {have} differ from the schedule {sorted(save_at)}; "
+                         f"not marking {args.output_dir} complete.")
+    # Written last: its presence is what marks the run finished (run_pilot.py checks it).
+    (args.output_dir / COMPLETE).write_text(json.dumps({**config, "status": "complete"}, indent=1))
+    print("saved steps:", have)
     return 0
 
 

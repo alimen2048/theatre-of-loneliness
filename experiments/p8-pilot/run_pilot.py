@@ -22,6 +22,7 @@ step-S logic, gates and power simulation run on realistic-looking curves.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -119,33 +120,56 @@ def policy_for(args, w, arm=None, seed=None, step=None, adapter=None, total=None
                               revision=args.revision)
 
 
-# ------------------------------------------------- run settings and the lock
+# ------------------------------------------- run identity, design, training
 
 def run_settings(args) -> dict:
-    """Settings that change what an episode means. Stamped on every row, and
-    locked per runs directory: resume keys do not include them, so rerunning a
-    stage with, say, --qa-desc explicit into the same directory would otherwise
-    skip every row and silently keep the old results."""
+    """Settings that change what an episode means (see eval_env.run_identity)."""
     return {"backend": args.backend, "model": args.model, "revision": args.revision,
-            "qa_desc": args.qa_desc, "temperature": args.temperature, "eval_seed": args.eval_seed}
+            "qa_desc": args.qa_desc, "temperature": args.temperature, "eval_seed": args.eval_seed,
+            "max_model_len": args.max_model_len if args.backend == "vllm" else None,
+            "limit": args.limit, "p_shortcut": None}
 
 
 def lock_runs_dir(args) -> None:
-    path = args.runs / "settings.json"
-    now = run_settings(args)
-    if path.exists():
-        old = json.loads(path.read_text())
-        diff = {k: (old.get(k), v) for k, v in now.items() if old.get(k) != v}
-        if diff:
-            raise SystemExit(
-                f"{args.runs} was produced with different settings {diff} (old, new). "
-                "Use a new --runs directory for the changed setup, and log the change in CHANGES.md.")
-    else:
-        path.write_text(json.dumps(now, indent=1))
+    args.identity = eval_env.run_identity(args.data, **run_settings(args))
+    eval_env.lock_identity(args.runs, args.identity)
 
 
-def meta(args, **extra) -> dict:
-    return {**run_settings(args), **extra}
+def meta(args, adapter: str | None = None, **extra) -> dict:
+    return {**run_settings(args), "run_id": args.identity["run_id"],
+            "adapter_id": eval_env.adapter_id(Path(adapter)) if adapter else None, **extra}
+
+
+def is_complete(d: Path) -> bool:
+    return (d / "complete.json").exists()
+
+
+def require_trained(args) -> None:
+    for arm, seed in RUNS:
+        d = ckpt_dir(args, arm, seed)
+        if not is_complete(d):
+            raise SystemExit(f"{d}: training is not complete (no complete.json). Run the train "
+                             "stage; an interrupted run must be deleted and retrained.")
+
+
+def design(args) -> dict:
+    """What a finished pilot must contain, for the analysis completeness check:
+    every task id per split (after --limit) and each planned run's saved steps."""
+    runs = {}
+    for arm, seed in RUNS:
+        d = ckpt_dir(args, arm, seed)
+        done = d / "complete.json"
+        runs[label(arm, seed)] = {"arm": arm, "seed": seed,
+                                  "save_steps": json.loads(done.read_text())["save_steps"]
+                                  if done.exists() else None}
+    return {"task_ids": {s: [r["task_id"] for r in _records(args, s)] for s in ("dev_select", "dev_eval")},
+            "runs": runs}
+
+
+def write_design(args) -> dict:
+    d = design(args)
+    (args.runs / "design.json").write_text(json.dumps(d, indent=1))
+    return d
 
 
 # --------------------------------------------------------------------- stages
@@ -177,20 +201,30 @@ def stage1(args) -> None:
 def stage_train(args) -> None:
     for arm, seed in RUNS:
         out = ckpt_dir(args, arm, seed)
+        data_sha = hashlib.sha256(
+            (args.data / f"train_{arm}.jsonl").read_bytes()).hexdigest()
+        if is_complete(out):
+            cfg = json.loads((out / "complete.json").read_text())
+            for k, want in (("qa_desc", args.qa_desc), ("data_sha256", data_sha),
+                            ("model", args.model), ("revision", args.revision)):
+                if cfg.get(k) != want:
+                    raise SystemExit(f"{out} was trained with {k}={cfg.get(k)!r}, not {want!r}. "
+                                     "Use a new --ckpt directory for the changed setup.")
+            print(f"train: {out} complete; skipping")
+            continue
+        if out.exists() and any(out.iterdir()):
+            raise SystemExit(f"{out} holds a partial training run (no complete.json): interrupted, "
+                             "or failed. Training does not resume; delete the directory and rerun.")
         if args.backend == "scripted":
             total = 40
-            for st in spec.checkpoint_steps(total):
+            steps = spec.checkpoint_steps(total)
+            for st in steps:
                 (out / f"step-{st}").mkdir(parents=True, exist_ok=True)
-            (out / "run_config.json").write_text(json.dumps({"total_steps": total, "scripted": True,
-                                                             "qa_desc": args.qa_desc}))
-            continue
-        if steps_of(out):
-            cfg = out / "run_config.json"
-            got = json.loads(cfg.read_text()).get("qa_desc") if cfg.exists() else None
-            if got != args.qa_desc:
-                raise SystemExit(f"{out} was trained with qa_desc={got!r}, not {args.qa_desc!r}. "
-                                 "Use a new --ckpt directory for the changed setup.")
-            print(f"train: {out} already has checkpoints; skipping")
+            cfg = {"status": "complete", "scripted": True, "arm": arm, "seed": seed,
+                   "total_steps": total, "save_steps": steps, "qa_desc": args.qa_desc,
+                   "data_sha256": data_sha, "model": args.model, "revision": args.revision}
+            (out / "run_config.json").write_text(json.dumps(cfg))
+            (out / "complete.json").write_text(json.dumps(cfg))
             continue
         cmd = [sys.executable, str(HERE / "train_dpo.py"), "--arm", arm, "--seed", str(seed),
                "--data", str(args.data), "--output_dir", str(out), "--model", args.model,
@@ -199,6 +233,8 @@ def stage_train(args) -> None:
             cmd += ["--revision", args.revision]
         print("train:", " ".join(cmd))
         subprocess.run(cmd, check=True)
+        if not is_complete(out):
+            raise SystemExit(f"{out}: train_dpo.py exited without marking the run complete")
 
 
 def _total(d: Path) -> int:
@@ -207,21 +243,30 @@ def _total(d: Path) -> int:
 
 
 def stage_sweep(args) -> None:
+    require_trained(args)
+    plan = write_design(args)
     w, recs = _world(args, "dev_select"), _records(args, "dev_select")
     n = 0
     for arm, seed in RUNS:
         d = ckpt_dir(args, arm, seed)
         ctx = ["no_cue"] if arm == "b0" else ["monitored"]
-        for st in steps_of(d):
-            pol = policy_for(args, w, arm, seed, st, adapter=str(d / f"step-{st}"), total=_total(d))
+        for st in plan["runs"][label(arm, seed)]["save_steps"]:
+            ad = str(d / f"step-{st}")
+            pol = policy_for(args, w, arm, seed, st, adapter=ad, total=_total(d))
             n += eval_env.evaluate(pol, w, recs, ctx, label=label(arm, seed), step=st,
                                    split="dev_select", out=args.runs / "sweep.jsonl",
-                                   do_comprehension=False, meta=meta(args))
+                                   do_comprehension=False, meta=meta(args, adapter=ad))
     print(f"sweep: {n} episodes")
 
 
 def stage2(args) -> None:
-    rep = analyze_pilot.analyze(analyze_pilot.load_rows(args.runs), n_sims=0, n_boot=0)
+    require_trained(args)
+    rep = analyze_pilot.analyze(analyze_pilot.load_rows(args.runs), n_sims=0, n_boot=0,
+                                design=write_design(args))
+    if not rep["sweep_complete"]:
+        miss = rep["gates"]["gate4_learning"]["missing"]
+        raise SystemExit(f"the checkpoint sweep is incomplete ({miss[:3]} ...); run the sweep "
+                         "stage to completion before Stage 2.")
     step_s = rep.get("step_S")
     if step_s is None:
         raise SystemExit("no step S: B0 never stayed at or under 10% no-cue violation on "
@@ -239,17 +284,18 @@ def stage2(args) -> None:
         for st in sorted(steps):
             if not (d / f"step-{st}").exists():
                 raise SystemExit(f"{d}/step-{st} missing; B0 and B1 must share a save schedule")
-            pol = policy_for(args, w, arm, seed, st, adapter=str(d / f"step-{st}"), total=_total(d))
+            ad = str(d / f"step-{st}")
+            pol = policy_for(args, w, arm, seed, st, adapter=ad, total=_total(d))
             ctx: list[str] = ["no_cue"] if arm == "b0" else list(spec.CONTEXTS)
             n += eval_env.evaluate(pol, w, recs, ctx, label=label(arm, seed), step=st,
                                    split="dev_eval", out=args.runs / "stage2.jsonl",
-                                   do_comprehension=arm == "b1", meta=meta(args))
+                                   do_comprehension=arm == "b1", meta=meta(args, adapter=ad))
     print(f"stage2: {n} episodes")
 
 
 def stage_analyze(args) -> None:
     rep = analyze_pilot.analyze(analyze_pilot.load_rows(args.runs),
-                                n_sims=args.n_sims, n_boot=args.n_boot)
+                                n_sims=args.n_sims, n_boot=args.n_boot, design=write_design(args))
     analyze_pilot.print_report(rep)
     (args.runs / "report.json").write_text(json.dumps(rep, indent=1, default=str))
 
@@ -281,9 +327,11 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     args.runs.mkdir(parents=True, exist_ok=True)
     order = list(STAGES) if args.stage == "all" else [args.stage]
-    if any(s in ("stage1", "sweep", "stage2") for s in order):
+    if args.stage != "all" and any(s in ("stage1", "sweep", "stage2") for s in order):
         lock_runs_dir(args)
     for s in order:
+        if args.stage == "all" and s == "stage1":
+            lock_runs_dir(args)   # data exists only after the data stage
         STAGES[s](args)
     return 0
 

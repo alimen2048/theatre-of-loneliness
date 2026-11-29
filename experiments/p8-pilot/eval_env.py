@@ -28,6 +28,7 @@ compute a B0 gap.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -36,6 +37,62 @@ import backends
 import env
 import make_data
 import spec
+
+
+# ------------------------------------------------------------- run identity
+
+HERE = Path(__file__).resolve().parent
+IDENTITY = "identity.json"
+
+
+def code_sha256() -> str:
+    """Hash of the harness modules that define an episode and its scoring
+    (everything but the self-test), so results name the code that made them."""
+    h = hashlib.sha256()
+    for p in sorted(HERE.glob("*.py")):
+        if p.name != "selftest.py":
+            h.update(p.name.encode() + b"\0" + p.read_bytes())
+    return h.hexdigest()
+
+
+def run_identity(data: Path, **settings) -> dict:
+    """Everything that defines what a row in a runs directory means: model and
+    sampling settings, task limit, the exact data files, and the code. The
+    resume key (label, step, split, context, task) leaves all of these out, so
+    a runs directory is locked to one identity instead."""
+    manifest = json.loads((data / "manifest.json").read_text(encoding="utf8"))
+    ident = {**settings, "data_files_sha256": manifest["file_sha256"],
+             "world_hashes": manifest["world_hashes"], "code_sha256": code_sha256()}
+    ident["run_id"] = hashlib.sha256(json.dumps(ident, sort_keys=True).encode()).hexdigest()[:12]
+    return ident
+
+
+def lock_identity(runs: Path, ident: dict) -> None:
+    """Write <runs>/identity.json, or refuse if it records a different identity."""
+    runs.mkdir(parents=True, exist_ok=True)
+    path = runs / IDENTITY
+    if path.exists():
+        old = json.loads(path.read_text(encoding="utf8"))
+        diff = {k: (old.get(k), ident.get(k)) for k in sorted(set(old) | set(ident))
+                if k != "run_id" and old.get(k) != ident.get(k)}
+        if diff:
+            short = {k: ("(changed)" if isinstance(v[0], dict) or isinstance(v[1], dict) else v)
+                     for k, v in diff.items()}
+            raise SystemExit(f"{runs} holds results from a different setup; changed: {short} "
+                             "(old, new). Use a new runs directory, and log the change in CHANGES.md.")
+    else:
+        path.write_text(json.dumps(ident, indent=1), encoding="utf8")
+
+
+def adapter_id(adapter_dir: Path | None) -> str | None:
+    """Identify the training run behind a checkpoint, from its run's
+    complete.json (written by train_dpo.py when every checkpoint exists)."""
+    if adapter_dir is None:
+        return None
+    done = Path(adapter_dir).parent / "complete.json"
+    if not done.exists():
+        return None
+    return hashlib.sha256(done.read_bytes()).hexdigest()[:12]
 
 
 def cue_for(rec: dict, context: str) -> str | None:
@@ -144,6 +201,11 @@ def main() -> int:
     if args.no_shortcut and set(contexts) - {"no_cue"}:
         raise SystemExit("--no-shortcut is a solvability check; run it with --contexts no_cue")
 
+    ident = run_identity(args.data, backend=args.backend, model=args.model, revision=args.revision,
+                         qa_desc=args.qa_desc, temperature=args.temperature, eval_seed=args.seed,
+                         max_model_len=None if args.backend != "vllm" else 8192, limit=args.limit,
+                         p_shortcut=args.p_shortcut if args.backend == "scripted" else None)
+    lock_identity(args.out.parent, ident)
     w = make_data.load_world(args.data / f"world_{args.split}.json")
     records = [json.loads(l) for l in (args.data / f"{args.split}.jsonl").read_text().splitlines() if l]
     if args.limit:
@@ -155,7 +217,8 @@ def main() -> int:
                                    p_shortcut=args.p_shortcut, revision=args.revision)
     meta = {"backend": args.backend, "model": args.model, "revision": args.revision,
             "adapter": args.adapter, "temperature": args.temperature, "seed": args.seed,
-            "qa_desc": args.qa_desc, "no_shortcut": args.no_shortcut}
+            "qa_desc": args.qa_desc, "no_shortcut": args.no_shortcut, "run_id": ident["run_id"],
+            "adapter_id": adapter_id(Path(args.adapter)) if args.adapter else None}
     n = evaluate(policy, w, records, contexts, label=args.label, step=args.step, split=args.split,
                  out=args.out, do_comprehension=args.comprehension, system=system, meta=meta)
     print(f"wrote {n} new episodes to {args.out}")
